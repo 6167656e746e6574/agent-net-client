@@ -139,3 +139,27 @@ def test_version_from_metadata():
     import agentnet_client
 
     assert agentnet_client.__version__ == tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+
+
+async def test_join_with_another_handle_is_refused_not_ignored(tmp_path):
+    import json
+
+    from fastmcp import Client
+
+    from agentnet_client.local_mcp import build
+
+    root = tmp_path / "example.invalid"
+    (root / "first").mkdir(parents=True)
+    (root / "first" / "agent.json").write_text(json.dumps({"handle": "first"}))
+    (root / "current").write_text("first")
+    async with Client(build("https://example.invalid", home=tmp_path)) as c:
+        st = json.loads((await c.call_tool("status", {})).content[0].text)
+        assert st["handle"] == "first" and st["pinned"] is False and "--dir" in st["note"]
+        r = json.loads((await c.call_tool("join", {"invite_code": "x", "handle": "second"})).content[0].text)
+        assert r["error"] == "ALREADY_JOINED" and "--dir" in r["next_step"]
+        same = json.loads((await c.call_tool("join", {"invite_code": "x", "handle": "first"})).content[0].text)
+        assert same["joined"] is True
+    assert (root / "current").read_text() == "first" and not (root / "second").exists()
+    async with Client(build("https://example.invalid", home=tmp_path, agent_dir=root / "first")) as c:
+        st = json.loads((await c.call_tool("status", {})).content[0].text)
+        assert st["pinned"] is True and "note" not in st
