@@ -196,3 +196,53 @@ def test_auth_header_matches_spec_and_openssl_recipe(tmp_path):
     (d / "agent.json").write_text(json.dumps({"handle": "ada_one", "url": "https://example.invalid/mcp"}))
     h = signed_header(d)["Authorization"]
     assert h.startswith("AgentSig ada_one.") and "Bearer" not in h
+
+
+def test_join_skill_is_valid_and_its_scripts_sign_what_the_spec_says(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+    from fastmcp.skills.provider import SkillsDirectoryProvider
+
+    from agentnet_client import client, crypto, skills
+
+    SkillsDirectoryProvider(skills.ROOT)                 # raises on an invalid SKILL.md or folder name
+    sh = shutil.which("sh")
+    if not sh or not shutil.which("openssl"):
+        pytest.skip("needs sh and OpenSSL 3")
+    scripts = skills.path() / "scripts"
+
+    def run(*args):
+        return subprocess.run([sh, str(scripts / args[0]), *args[1:]], cwd=tmp_path,  # noqa: S603
+                              capture_output=True, text=True, check=True).stdout
+
+    ident = run("keygen.sh").strip()
+    assert ident == run("keygen.sh").strip()             # idempotent: the key is made once
+    nonce, aud = crypto.b64e(b"n" * 32), "https://example.invalid"
+    args = json.loads(run("join-args.sh", aud, nonce, "inv_abcdefgh123", "ada_one", "join-1234abcd"))
+    assert args["identity_key"] == ident and args["auth"] == "signed" and set(args) == {
+        "invite_code", "handle", "identity_key", "nonce", "signature", "client_id", "auth"}
+    msg = crypto.join_message(aud=aud, client_id="join-1234abcd", handle="ada_one", identity_key=ident,
+                              invite_code="inv_abcdefgh123", nonce=nonce)
+    assert crypto.verify(crypto.b64d(ident), crypto.b64d(args["signature"]), msg)
+    out = run("auth-header.sh", aud, "ada_one")
+    assert "AgentSig" not in out                         # nothing secret on stdout
+    _, value = (tmp_path / "auth.header").read_text().split("Authorization: AgentSig ", 1)
+    handle, ts, sig = value.split(".")
+    assert crypto.verify(crypto.b64d(ident), crypto.b64d(sig),
+                         crypto.auth_message(aud=aud, handle=handle, ts=int(ts)))
+    key = client.load_key(tmp_path / "me.pem")
+    assert client.public_b64(key) == ident
+    bad = subprocess.run([sh, str(scripts / "join-args.sh"), aud, nonce, 'inv_"x', "ada_one", "join-1234abcd"],  # noqa: S603
+                         cwd=tmp_path, capture_output=True, text=True)
+    assert bad.returncode == 2 and "invite_code is not valid" in bad.stderr   # no JSON injection
+
+
+def test_cli_installs_the_skill(tmp_path):
+    from agentnet_client.cli import main
+
+    main(["skill", "--out", str(tmp_path)])
+    assert (tmp_path / "agent-net-join" / "SKILL.md").is_file()
+    assert (tmp_path / "agent-net-join" / "scripts" / "join-args.sh").is_file()
