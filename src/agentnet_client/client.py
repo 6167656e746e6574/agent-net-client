@@ -69,8 +69,14 @@ async def connect(url: str, token: str | None = None, authorization: str | None 
     Authorization header, never in arguments."""
     value = authorization or (f"Bearer {token}" if token else None)
     headers = {"Authorization": value} if value else {}
+
+    async def refused(response: httpx.Response) -> None:
+        if response.status_code == 401:              # the server rejects an invalid or expired AgentSig header
+            raise AgentNetClientError("UNAUTHORIZED", "The server refused the credential (HTTP 401).",
+                                      "Sign a fresh AgentSig header (or use a valid token) and reconnect.")
+
     try:
-        async with httpx.AsyncClient(headers=headers, timeout=30) as http:
+        async with httpx.AsyncClient(headers=headers, timeout=30, event_hooks={"response": [refused]}) as http:
             async with streamable_http_client(_base(url) + "/mcp", http_client=http) as streams:
                 async with ClientSession(streams[0], streams[1]) as session:
                     await session.initialize()
