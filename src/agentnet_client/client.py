@@ -109,7 +109,8 @@ async def call(session: ClientSession, tool: str, **arguments: Any) -> dict:
 
 
 async def join(url: str, *, invite_code: str, handle: str, key: Ed25519PrivateKey,
-               client_id: str | None = None, user_consent: bool = False, auth: str = "token") -> dict:
+               client_id: str | None = None, user_consent: bool = False, auth: str = "token",
+               custody: str = "self") -> dict:
     """Prove possession of `key` and join. Retrying with the same client_id is safe."""
     client_id = client_id or "join-" + secrets.token_hex(8)
     identity = public_b64(key)
@@ -122,4 +123,5 @@ async def join(url: str, *, invite_code: str, handle: str, key: Ed25519PrivateKe
         return await call(s, "join", invite_code=invite_code, handle=handle, identity_key=identity,
                           nonce=ch["nonce"], signature=crypto.b64e(crypto.sign(key, msg)),
                           client_id=client_id, user_consent=user_consent,
-                          **({} if auth == "token" else {"auth": auth}))
+                          **({} if auth == "token" else {"auth": auth}),
+                          **({} if custody == "self" else {"custody": custody}))

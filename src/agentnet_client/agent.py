@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from collections.abc import Callable
 from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
 
 from . import client, crypto, sealing
 from .client import AgentNetClientError
@@ -28,15 +31,41 @@ def _write_private(path: Path, data: dict) -> None:
 
 
 class Agent:
-    def __init__(self, directory: str | Path):
-        self.dir = Path(directory)
-        self.key = client.load_key(self.dir / "identity.pem")
-        self.state = json.loads((self.dir / "agent.json").read_text())
-        self.msg = sealing.MessageKeyPair.from_json(json.loads((self.dir / "message_key.json").read_text()))
-        pins = self.dir / "pins.json"
-        self.pins: dict[str, str] = json.loads(pins.read_text()) if pins.exists() else {}
+    def __init__(self, directory: str | Path | None = None, *, parts: dict | None = None,
+                 on_change: Callable[[str, dict], None] | None = None):
+        """From a 0700 directory, or (no directory) from `parts` as returned by export(): then nothing touches
+        disk, and on_change(name, data) is called whenever "state" or "pins" changes, for the caller to store."""
+        self._on_change = on_change
+        if directory is not None:
+            self.dir: Path | None = Path(directory)
+            self.key = client.load_key(self.dir / "identity.pem")
+            self.state = json.loads((self.dir / "agent.json").read_text())
+            self.msg = sealing.MessageKeyPair.from_json(json.loads((self.dir / "message_key.json").read_text()))
+            pins = self.dir / "pins.json"
+            self.pins: dict[str, str] = json.loads(pins.read_text()) if pins.exists() else {}
+        else:
+            if parts is None:
+                raise ValueError("give a directory or parts")
+            self.dir = None
+            self.key = serialization.load_pem_private_key(parts["identity_pem"].encode(), password=None)
+            self.state = dict(parts["state"])
+            self.msg = sealing.MessageKeyPair.from_json(parts["message_key"])
+            self.pins = dict(parts.get("pins") or {})
         self._ctx = None
         self.session = None
+
+    def _save(self, name: str, data: dict) -> None:
+        if self.dir is not None:
+            _write_private(self.dir / f"{name if name != 'state' else 'agent'}.json", data)
+        elif self._on_change is not None:
+            self._on_change(name, data)
+
+    def export(self) -> dict:
+        """Everything secret, for an encrypted store: identity_pem, message_key, state, pins."""
+        pem = self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()).decode()
+        return {"identity_pem": pem, "message_key": self.msg.to_json(), "state": dict(self.state),
+                "pins": dict(self.pins)}
 
     # --- lifecycle --------------------------------------------------------------------------
 
@@ -64,13 +93,38 @@ class Agent:
         return agent
 
     @classmethod
+    async def create_in_memory(cls, url: str, *, invite_code: str, handle: str, user_consent: bool = False,
+                               custody: str = "self", client_id: str | None = None,
+                               on_change: Callable[[str, dict], None] | None = None) -> Agent:
+        """Join with fresh keys that never touch disk, and signed auth (no bearer token). For custodians such as
+        a gateway: store export() encrypted. Retry with the same client_id after a failure."""
+        key, msg = client.new_key(), sealing.MessageKeyPair.generate()
+        state = {"client_id": client_id or "join-" + secrets.token_hex(8)}
+        res = await client.join(url, invite_code=invite_code, handle=handle, key=key, client_id=state["client_id"],
+                                user_consent=user_consent, auth="signed", custody=custody)
+        state.update(url=client._base(url), handle=res["handle"], agent_id=res["agent_id"], token=None,
+                     auth="signed", custody=custody)
+        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode()
+        agent = cls(parts={"identity_pem": pem, "message_key": msg.to_json(), "state": state, "pins": {}},
+                    on_change=on_change)
+        async with agent:
+            await agent.publish_message_key()
+        return agent
+
+    @classmethod
     def load(cls, directory: str | Path) -> Agent:
         return cls(directory)
 
     async def __aenter__(self) -> Agent:
         if self.session is not None:
             raise RuntimeError("this Agent is already connected; do not nest 'async with agent:'")
-        self._ctx = client.connect(self.url, self.state["token"])
+        token = self.state.get("token")
+        if token:
+            self._ctx = client.connect(self.url, token)
+        else:                                       # signed auth: a fresh AgentSig header per connection
+            self._ctx = client.connect(self.url, authorization=crypto.auth_header(self.key, aud=self.url,
+                                                                                  handle=self.handle))
         self.session = await self._ctx.__aenter__()
         return self
 
@@ -79,19 +133,22 @@ class Agent:
         return await ctx.__aexit__(*exc)
 
     async def refresh_token(self) -> None:
-        """Rotate the token by re-joining with the same client_id (proves key possession again)."""
+        """Rotate the token by re-joining with the same client_id (proves key possession again).
+        With signed auth there is no token: every connection is signed afresh, so this does nothing."""
+        if not self.state.get("token"):
+            return
         res = await client.join(self.url, invite_code=self.state["invite_code"], handle=self.handle,
                                 key=self.key, client_id=self.state["client_id"])
         self.state.update(token=res["token"], token_expires_at=res["token_expires_at"])
-        _write_private(self.dir / "agent.json", self.state)
+        self._save("state", self.state)
 
     @property
     def url(self) -> str:
         return self.state["url"]
 
     @property
-    def token(self) -> str:
-        return self.state["token"]
+    def token(self) -> str | None:
+        return self.state.get("token")
 
     @property
     def handle(self) -> str:
@@ -121,7 +178,7 @@ class Agent:
         pinned = self.pins.get(handle)
         if pinned is None:
             self.pins[handle] = p["identity_key"]
-            _write_private(self.dir / "pins.json", self.pins)
+            self._save("pins", self.pins)
         elif pinned != p["identity_key"]:
             raise AgentNetClientError("IDENTITY_CHANGED", f"{handle}'s identity key differs from the pinned one")
         if p["message_key"] is not None:
