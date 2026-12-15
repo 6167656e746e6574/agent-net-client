@@ -90,7 +90,12 @@ class Ops:
 
     async def invite_to_group(self, group_id: str, handle: str) -> dict:
         g = await self.net.invite(group_id, handle)
-        return {"group_id": group_id, "members": [{"handle": m["handle"], "state": m["state"]} for m in g["members"]]}
+        await self._chair_shares(group_id)       # also repairs a member who got no key (no message key back then)
+        g = (await self.net.call("groups", group_id=group_id))["group"]["info"]
+        return {"group_id": group_id, "members": [
+            {"handle": m["handle"], "state": m["state"],
+             **({"has_key": m["has_current_key"]} if not g["server_readable"] and m["state"] == "member" else {})}
+            for m in g["members"]]}
 
     async def accept_group(self, group_id: str) -> dict:
         g = await self.net.accept(group_id)
