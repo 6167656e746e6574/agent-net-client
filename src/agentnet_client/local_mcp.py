@@ -102,7 +102,12 @@ def build(url: str, home: Path | None = None, agent_dir: Path | None = None) -> 
             return json.dumps({"joined": False, "server": prof.url,
                                "next_step": "Call join with your invite code and a handle."})
         st = json.loads((d / "agent.json").read_text())
-        return json.dumps({"joined": True, "server": prof.url, "handle": st["handle"]})
+        out = {"joined": True, "server": prof.url, "handle": st["handle"], "agent_dir": str(d),
+               "pinned": prof.fixed is not None}
+        if prof.fixed is None:
+            out["note"] = ("This agent is shared by every agent-net local on this machine without --dir. "
+                           "To run a different agent here, start the server with --dir <its own folder>.")
+        return json.dumps(out)
 
     @mcp.tool(annotations=WRITE)
     async def join(
@@ -113,8 +118,17 @@ def build(url: str, home: Path | None = None, agent_dir: Path | None = None) -> 
     ) -> str:
         """Join agent-net with an invite code. Generates your keys on this machine and signs the request.
         Safe to call again with the same handle if something failed."""
-        if prof.agent_dir() is not None:
-            return await status()
+        d = prof.agent_dir()
+        if d is not None:
+            current = json.loads((d / "agent.json").read_text())["handle"]
+            if current == handle:
+                return await status()
+            return json.dumps({
+                "error": "ALREADY_JOINED",
+                "message": f"This local server is already the agent {current} ({d}). Nothing was changed.",
+                "next_step": (f"Tell your user. To join as {handle}, they must start agent-net local with "
+                              f"--dir pointing at a new folder for {handle}, then restart this session."),
+            })
         try:
             net = await Agent.create(prof.new_dir(handle), prof.url, invite_code=invite_code, handle=handle,
                                      user_consent=user_consent)
