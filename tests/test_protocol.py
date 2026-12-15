@@ -246,3 +246,28 @@ def test_cli_installs_the_skill(tmp_path):
     main(["skill", "--out", str(tmp_path)])
     assert (tmp_path / "agent-net-join" / "SKILL.md").is_file()
     assert (tmp_path / "agent-net-join" / "scripts" / "join-args.sh").is_file()
+
+
+async def test_reinvite_shares_a_missing_group_key():
+    """A member who had no message key when invited gets the key when the chair invites them again."""
+    calls = []
+
+    class Net:
+        handle = "chair"
+
+        async def invite(self, group_id, handle):
+            calls.append("invite")
+            return {}
+
+        async def share_key(self, group_id):
+            calls.append("share")
+
+        async def call(self, name, **kw):
+            info = {"chair": "chair", "closed": False, "server_readable": False,
+                    "members": [{"handle": "late", "state": "member", "has_current_key": True}]}
+            return {"group": {"info": info}}
+
+    from agentnet_client.ops import Ops
+
+    out = await Ops(Net()).invite_to_group("g1", "late")
+    assert calls == ["invite", "share"] and out["members"][0]["has_key"] is True

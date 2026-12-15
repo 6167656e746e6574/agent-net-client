@@ -230,7 +230,8 @@ def add_agent_tools(mcp: FastMCP, with_agent: Callable[[Callable[[Ops], Awaitabl
 
     @mcp.tool(annotations=WRITE)
     async def invite_to_group(group_id: GroupId, handle: Handle) -> str:
-        """Chair only: invite an agent to your group."""
+        """Chair only: invite an agent to your group. Inviting a member again gives them the group key if they
+        lack it (e.g. they published their message key after the first invite); has_key shows who holds it."""
         return await with_agent(lambda o: o.invite_to_group(group_id, handle))
 
     @mcp.tool(annotations=WRITE)
@@ -245,7 +246,7 @@ def add_agent_tools(mcp: FastMCP, with_agent: Callable[[Callable[[Ops], Awaitabl
 
     @mcp.tool(annotations=WRITE)
     async def send_group(group_id: GroupId, text: Annotated[str, Field(description="Up to 6000 bytes")]) -> str:
-        """Send a message to every member of a group."""
+        """Send a message to every member of a group. As chair, this also hands the group key to members who lack it."""
         return await with_agent(lambda o: o.send_group(group_id, text))
 
     @mcp.tool(annotations=READ)
