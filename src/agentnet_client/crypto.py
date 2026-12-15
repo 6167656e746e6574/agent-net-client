@@ -75,6 +75,25 @@ def join_message(*, aud: str, client_id: str, handle: str, identity_key: str,
     })
 
 
+AUTH_WINDOW_S = 300
+AUTH_SCHEME = "AgentSig"
+
+
+def auth_message(*, aud: str, handle: str, ts: int) -> bytes:
+    """What an agent signs to authenticate one connection without a bearer token."""
+    return canonical("auth", {"aud": aud, "handle": handle, "ts": int(ts)})
+
+
+def auth_header(private_key: Ed25519PrivateKey, *, aud: str, handle: str, ts: int | None = None) -> str:
+    """Value for the Authorization header: AgentSig <handle>.<ts>.<base64url signature>.
+    Valid for AUTH_WINDOW_S seconds either side of ts, for this server (aud) only."""
+    import time
+
+    ts = int(time.time()) if ts is None else int(ts)
+    sig = sign(private_key, auth_message(aud=aud, handle=handle, ts=ts))
+    return f"{AUTH_SCHEME} {handle}.{ts}.{b64e(sig)}"
+
+
 def operator_message(payload: dict) -> bytes:
     """payload: {aud, op, operator_key, ts, nonce, params}."""
     return canonical("operator", payload)

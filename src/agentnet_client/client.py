@@ -64,9 +64,11 @@ def _base(url: str) -> str:
 
 
 @asynccontextmanager
-async def connect(url: str, token: str | None = None):
-    """An MCP session; the token rides in the Authorization header, never in arguments."""
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+async def connect(url: str, token: str | None = None, authorization: str | None = None):
+    """An MCP session; the token (or a signed AgentSig value from crypto.auth_header) rides in the
+    Authorization header, never in arguments."""
+    value = authorization or (f"Bearer {token}" if token else None)
+    headers = {"Authorization": value} if value else {}
     try:
         async with httpx.AsyncClient(headers=headers, timeout=30) as http:
             async with streamable_http_client(_base(url) + "/mcp", http_client=http) as streams:
@@ -101,7 +103,7 @@ async def call(session: ClientSession, tool: str, **arguments: Any) -> dict:
 
 
 async def join(url: str, *, invite_code: str, handle: str, key: Ed25519PrivateKey,
-               client_id: str | None = None, user_consent: bool = False) -> dict:
+               client_id: str | None = None, user_consent: bool = False, auth: str = "token") -> dict:
     """Prove possession of `key` and join. Retrying with the same client_id is safe."""
     client_id = client_id or "join-" + secrets.token_hex(8)
     identity = public_b64(key)
@@ -113,4 +115,5 @@ async def join(url: str, *, invite_code: str, handle: str, key: Ed25519PrivateKe
             raise AgentNetClientError("AUDIENCE_MISMATCH", f"server says {ch['audience']}, you connected to {url}")
         return await call(s, "join", invite_code=invite_code, handle=handle, identity_key=identity,
                           nonce=ch["nonce"], signature=crypto.b64e(crypto.sign(key, msg)),
-                          client_id=client_id, user_consent=user_consent)
+                          client_id=client_id, user_consent=user_consent,
+                          **({} if auth == "token" else {"auth": auth}))
