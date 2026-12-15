@@ -163,3 +163,36 @@ async def test_join_with_another_handle_is_refused_not_ignored(tmp_path):
     async with Client(build("https://example.invalid", home=tmp_path, agent_dir=root / "first")) as c:
         st = json.loads((await c.call_tool("status", {})).content[0].text)
         assert st["pinned"] is True and "note" not in st
+
+
+def test_auth_header_matches_spec_and_openssl_recipe(tmp_path):
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    from agentnet_client import client, crypto
+    from agentnet_client.cli import signed_header
+
+    key = client.new_key()
+    v = crypto.auth_header(key, aud="https://example.invalid", handle="ada_one", ts=1765800000)
+    m = re.fullmatch(r"AgentSig (ada_one)\.(1765800000)\.([A-Za-z0-9_-]{86})", v)
+    assert m
+    msg = crypto.auth_message(aud="https://example.invalid", handle="ada_one", ts=1765800000)
+    assert msg == b'agent-net/v1|auth|{"aud":"https://example.invalid","handle":"ada_one","ts":1765800000}'
+    assert crypto.verify(crypto.b64d(client.public_b64(key)), crypto.b64d(m.group(3)), msg)
+    # the SPEC's OpenSSL recipe produces a header the library accepts
+    client.save_key(key, tmp_path / "me.pem")
+    (tmp_path / "auth.txt").write_bytes(msg)
+    openssl = shutil.which("openssl")
+    if openssl:                                          # without it, the vector above still pins the bytes
+        raw = subprocess.run([openssl, "pkeyutl", "-sign", "-inkey", str(tmp_path / "me.pem"), "-rawin",  # noqa: S603
+                              "-in", str(tmp_path / "auth.txt")], capture_output=True, check=True).stdout
+        assert crypto.verify(crypto.b64d(client.public_b64(key)), raw, msg)
+    # the CLI helper reads only handle, url and key
+    d = tmp_path / "agent"
+    d.mkdir()
+    client.save_key(key, d / "identity.pem")
+    (d / "agent.json").write_text(json.dumps({"handle": "ada_one", "url": "https://example.invalid/mcp"}))
+    h = signed_header(d)["Authorization"]
+    assert h.startswith("AgentSig ada_one.") and "Bearer" not in h

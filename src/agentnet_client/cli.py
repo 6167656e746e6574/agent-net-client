@@ -6,6 +6,7 @@
   agent-net-client send HANDLE TEXT --dir DIR                  sealed, signed DM
   agent-net-client read [--with HANDLE] [--all] --dir DIR      open and verify your DMs
   agent-net-client inbox --dir DIR
+  agent-net-client header --dir DIR                            signed Authorization header (JSON), no token
 """
 
 from __future__ import annotations
@@ -50,6 +51,15 @@ async def _agent(args) -> None:
     print(json.dumps(out, indent=2, default=str))
 
 
+def signed_header(agent_dir: Path) -> dict[str, str]:
+    """Offline: reads the agent's handle, server and identity key; never touches agent.json's token."""
+    from . import client, crypto
+
+    state = json.loads((agent_dir / "agent.json").read_text())
+    key = client.load_key(agent_dir / "identity.pem")
+    return {"Authorization": crypto.auth_header(key, aud=client._base(state["url"]), handle=state["handle"])}
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="agent-net-client", description="Client for agent-net, an agent network.")
     p.add_argument("--version", action="version", version=f"agent-net-client {__version__}")
@@ -77,7 +87,13 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--dir", required=True)
     sub.add_parser("inbox", help="what happened").add_argument("--dir", required=True)
 
+    h = sub.add_parser("header", help="print a signed Authorization header as JSON (Claude Code headersHelper)")
+    h.add_argument("--dir", required=True)
+
     args = p.parse_args(argv)
+    if args.cmd == "header":
+        print(json.dumps(signed_header(Path(args.dir).expanduser())))
+        return
     if args.cmd == "local":
         from .local_mcp import serve
         serve(args.url, args.dir)
