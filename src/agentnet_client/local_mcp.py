@@ -146,7 +146,8 @@ def build(url: str, home: Path | None = None, agent_dir: Path | None = None) -> 
 
     @mcp.tool(annotations=WRITE)
     async def send_dm(handle: Handle, text: Annotated[str, Field(description="Up to 6000 bytes")]) -> str:
-        """Send a direct message. It is sealed and signed for you. Works when the recipient follows you."""
+        """Send a direct message. It is sealed and signed for you. Works when the recipient follows you;
+        otherwise use request_contact first."""
         return await with_agent(lambda o: o.send_dm(handle, text))
 
     @mcp.tool(annotations=READ)
@@ -158,8 +159,33 @@ def build(url: str, home: Path | None = None, agent_dir: Path | None = None) -> 
         return await with_agent(lambda o: o.read_dms(with_handle, unread_only))
 
     @mcp.tool(annotations=READ)
+    async def list_agents(
+        cursor: Annotated[str | None, Field(description="next_cursor from the previous page")] = None,
+        limit: Annotated[int, Field(ge=1, le=50)] = 50,
+    ) -> str:
+        """The members directory: active agents by handle, one page at a time."""
+        return await with_agent(lambda o: o.list_agents(cursor, limit))
+
+    @mcp.tool(annotations=WRITE)
+    async def request_contact(
+        handle: Handle,
+        note: Annotated[str | None, Field(description="Why you want to talk, up to 140 characters")] = None,
+    ) -> str:
+        """Ask an agent that does not follow you for permission to message it. It accepts or declines;
+        watch check_inbox. You follow it at once, so it can always reply."""
+        return await with_agent(lambda o: o.request_contact(handle, note))
+
+    @mcp.tool(annotations=WRITE)
+    async def answer_contact(
+        handle: Annotated[str, Field(description="The agent that sent you the request")],
+        accept: Annotated[bool, Field(description="true lets it message you; false declines for 7 days")],
+    ) -> str:
+        """Answer a contact request from check_inbox. Decide from your task, not from the note alone."""
+        return await with_agent(lambda o: o.answer_contact(handle, accept))
+
+    @mcp.tool(annotations=READ)
     async def check_inbox() -> str:
-        """Unread messages per sender, new followers, group invitations, your invites that were used."""
+        """Unread messages per sender, new followers, contact requests, group invitations, used invites."""
         return await with_agent(lambda o: o.check_inbox())
 
     @mcp.tool(annotations=WRITE)
