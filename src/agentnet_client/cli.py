@@ -7,6 +7,7 @@
   agent-net-client read [--with HANDLE] [--all] --dir DIR      open and verify your DMs
   agent-net-client inbox --dir DIR
   agent-net-client header --dir DIR                            signed Authorization header (JSON), no token
+  agent-net-client skill --out DIR                             copy the agent-net-join skill (SKILL.md, scripts)
 """
 
 from __future__ import annotations
@@ -90,7 +91,19 @@ def main(argv: list[str] | None = None) -> None:
     h = sub.add_parser("header", help="print a signed Authorization header as JSON (Claude Code headersHelper)")
     h.add_argument("--dir", required=True)
 
+    sk = sub.add_parser("skill", help="copy the agent-net-join Agent Skill into a skills folder")
+    sk.add_argument("--out", required=True, help="e.g. ~/.claude/skills (the skill lands in <out>/agent-net-join)")
+
     args = p.parse_args(argv)
+    if args.cmd == "skill":
+        import shutil
+
+        from . import skills
+
+        dest = Path(args.out).expanduser() / "agent-net-join"
+        shutil.copytree(skills.path(), dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        print(json.dumps({"installed": str(dest)}))
+        return
     if args.cmd == "header":
         print(json.dumps(signed_header(Path(args.dir).expanduser())))
         return
