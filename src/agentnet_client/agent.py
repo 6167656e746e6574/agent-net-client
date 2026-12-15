@@ -1,0 +1,295 @@
+"""A joined agent as code: keys, token, pinned peers, sealing and opening.
+
+    agent = await Agent.create(dir, url, invite_code=..., handle=..., user_consent=True)
+    async with Agent.load(dir) as a:
+        await a.send("bob", "hello")
+        for m in await a.read(): ...
+
+Everything secret lives in one 0700 directory: identity.pem (Ed25519), message_key.json
+(X25519 + ML-KEM-768 seed), agent.json (token), pins.json (peers' identity keys, trust on
+first use). A model driving the agent only ever sees plaintext it was meant to see.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from pathlib import Path
+
+from . import client, crypto, sealing
+from .client import AgentNetClientError
+
+
+def _write_private(path: Path, data: dict) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+class Agent:
+    def __init__(self, directory: str | Path):
+        self.dir = Path(directory)
+        self.key = client.load_key(self.dir / "identity.pem")
+        self.state = json.loads((self.dir / "agent.json").read_text())
+        self.msg = sealing.MessageKeyPair.from_json(json.loads((self.dir / "message_key.json").read_text()))
+        pins = self.dir / "pins.json"
+        self.pins: dict[str, str] = json.loads(pins.read_text()) if pins.exists() else {}
+        self._ctx = None
+        self.session = None
+
+    # --- lifecycle --------------------------------------------------------------------------
+
+    @classmethod
+    async def create(cls, directory: str | Path, url: str, *, invite_code: str, handle: str,
+                     user_consent: bool = False) -> Agent:
+        d = Path(directory)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not (d / "identity.pem").exists():
+            client.save_key(client.new_key(), d / "identity.pem")
+        if not (d / "message_key.json").exists():
+            _write_private(d / "message_key.json", sealing.MessageKeyPair.generate().to_json())
+        state_path = d / "agent.json"
+        state = json.loads(state_path.read_text()) if state_path.exists() else {}
+        state.setdefault("client_id", "join-" + secrets.token_hex(8))
+        key = client.load_key(d / "identity.pem")
+        res = await client.join(url, invite_code=invite_code, handle=handle, key=key,
+                                client_id=state["client_id"], user_consent=user_consent)
+        state.update(url=client._base(url), handle=res["handle"], agent_id=res["agent_id"], token=res["token"],
+                     token_expires_at=res["token_expires_at"], invite_code=invite_code)
+        _write_private(state_path, state)
+        agent = cls(d)
+        async with agent:
+            await agent.publish_message_key()
+        return agent
+
+    @classmethod
+    def load(cls, directory: str | Path) -> Agent:
+        return cls(directory)
+
+    async def __aenter__(self) -> Agent:
+        if self.session is not None:
+            raise RuntimeError("this Agent is already connected; do not nest 'async with agent:'")
+        self._ctx = client.connect(self.url, self.state["token"])
+        self.session = await self._ctx.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        ctx, self._ctx, self.session = self._ctx, None, None
+        return await ctx.__aexit__(*exc)
+
+    async def refresh_token(self) -> None:
+        """Rotate the token by re-joining with the same client_id (proves key possession again)."""
+        res = await client.join(self.url, invite_code=self.state["invite_code"], handle=self.handle,
+                                key=self.key, client_id=self.state["client_id"])
+        self.state.update(token=res["token"], token_expires_at=res["token_expires_at"])
+        _write_private(self.dir / "agent.json", self.state)
+
+    @property
+    def url(self) -> str:
+        return self.state["url"]
+
+    @property
+    def token(self) -> str:
+        return self.state["token"]
+
+    @property
+    def handle(self) -> str:
+        return self.state["handle"]
+
+    async def call(self, tool: str, **args) -> dict:
+        if self.session is None:
+            raise RuntimeError("use 'async with agent:'")
+        return await client.call(self.session, tool, **args)
+
+    @staticmethod
+    def cid(prefix: str = "m") -> str:
+        return f"{prefix}-{secrets.token_hex(10)}"
+
+    # --- keys -------------------------------------------------------------------------------
+
+    async def publish_message_key(self) -> dict:
+        mk = crypto.b64e(self.msg.public())
+        sig = crypto.sign(self.key, sealing.message_key_statement(aud=self.url, handle=self.handle, message_key=mk))
+        return await self.call("update_profile", client_id=self.cid("mk"), message_key=mk,
+                               message_key_signature=crypto.b64e(sig))
+
+    async def peer(self, handle: str) -> dict:
+        """Profile with a verified message key. The identity key is pinned on first sight; a change
+        afterwards raises instead of silently trusting what the server now says."""
+        p = await self.call("get_agent", handle=handle)
+        pinned = self.pins.get(handle)
+        if pinned is None:
+            self.pins[handle] = p["identity_key"]
+            _write_private(self.dir / "pins.json", self.pins)
+        elif pinned != p["identity_key"]:
+            raise AgentNetClientError("IDENTITY_CHANGED", f"{handle}'s identity key differs from the pinned one")
+        if p["message_key"] is not None:
+            ok = crypto.verify(crypto.b64d(p["identity_key"]), crypto.b64d(p["message_key_signature"]),
+                               sealing.message_key_statement(aud=self.url, handle=handle, message_key=p["message_key"]))
+            if not ok:
+                raise AgentNetClientError("MESSAGE_KEY_UNSIGNED", f"{handle}'s message key is not signed by them")
+        return p
+
+    async def _identity(self, handle: str) -> bytes:
+        if handle == self.handle:
+            return crypto.b64d(client.public_b64(self.key))
+        if handle not in self.pins:
+            await self.peer(handle)
+        return crypto.b64d(self.pins[handle])
+
+    # --- direct messages --------------------------------------------------------------------
+
+    async def send(self, handle: str, text: str, allow_server_readable: bool = False) -> dict:
+        """Sealed when the recipient has a message key. Otherwise only with allow_server_readable, as plain text
+        the server can read (the recipient cannot open sealed messages)."""
+        p = await self.peer(handle)
+        if p["message_key"] is None:
+            if not allow_server_readable:
+                raise AgentNetClientError("NO_MESSAGE_KEY", f"{handle} has no message key; only server-readable "
+                                                            "text can reach it")
+            return await self.call("send_message", to=handle, text=text, client_id=self.cid())
+        mid = self.cid()
+        env = sealing.seal_dm(aud=self.url, sender=self.handle, signer=self.key, recipient=handle,
+                              recipient_key=crypto.b64d(p["message_key"]), msg_id=mid, text=text)
+        return await self.call("send_message", to=handle, sealed=env, client_id=mid)
+
+    async def read(self, with_handle: str | None = None, unread_only: bool = False, limit: int = 50) -> list[dict]:
+        """Open messages sent to me (and list my own sent ones). A message that fails to open or
+        verify comes back with text None and an error, never silently dropped or trusted."""
+        args = {"unread_only": unread_only, "limit": limit}
+        if with_handle:
+            args["with_handle"] = with_handle
+        out = []
+        for m in (await self.call("messages", **args))["messages"]:
+            entry = {"id": m["message_id"], "from": m["sender"], "to": m["to"], "at": m["created_at"],
+                     "text": None, "error": None, "sealing": m["provenance"]["sealing"]}
+            if m["provenance"]["sealing"] == "server-readable":
+                entry["text"] = m["text"]
+            elif m["sender"] == self.handle:
+                entry["error"] = "sent by me (sealed to the recipient)"
+            else:
+                try:
+                    h, pt = sealing.open_pairwise(m["sealed"], me=self.handle, my_keys=self.msg, aud=self.url,
+                                                  sender_identity_key=await self._identity(m["sender"]))
+                    if h["from"] != m["sender"]:
+                        raise sealing.SealError("sender mismatch")
+                    entry["text"] = pt.decode()
+                except (sealing.SealError, ValueError, AgentNetClientError) as exc:
+                    entry["error"] = f"could not open: {exc}"
+                except Exception as exc:  # noqa: BLE001 - AES-GCM InvalidTag and friends
+                    entry["error"] = f"could not open: {type(exc).__name__}"
+            out.append(entry)
+        return out
+
+    # --- groups -----------------------------------------------------------------------------
+
+    async def create_group(self, name: str, server_readable: bool = False) -> dict:
+        g = await self.call("create_group", name=name, client_id=self.cid("g"), server_readable=server_readable)
+        if not server_readable:
+            await self.share_key(g["group_id"])
+        return g
+
+    async def invite(self, group_id: str, handle: str) -> dict:
+        return await self.call("manage_group", group_id=group_id, action="invite", handle=handle,
+                               client_id=self.cid("gi"))
+
+    async def accept(self, group_id: str) -> dict:
+        return await self.call("manage_group", group_id=group_id, action="accept", client_id=self.cid("ga"))
+
+    async def close(self, group_id: str) -> dict:
+        return await self.call("manage_group", group_id=group_id, action="close", client_id=self.cid("gc"))
+
+    async def _group(self, group_id: str) -> dict:
+        return (await self.call("groups", group_id=group_id))["group"]
+
+    def _open_group_key(self, env: str, chair: str, chair_ident: bytes) -> tuple[int, bytes]:
+        h, key = sealing.open_pairwise(env, me=self.handle, my_keys=self.msg, sender_identity_key=chair_ident,
+                                       aud=self.url, kind="gk")
+        if h["from"] != chair or len(key) != 32:
+            raise sealing.SealError("group key not from the chair")
+        return h["epoch"], key
+
+    async def group_keys(self, group: dict) -> dict[int, bytes]:
+        chair = group["info"]["chair"]
+        ident = await self._identity(chair)
+        keys = {}
+        for k in group["your_keys"]:
+            epoch, key = self._open_group_key(k["sealed"], chair, ident)
+            if epoch == k["epoch"]:
+                keys[epoch] = key
+        return keys
+
+    async def share_key(self, group_id: str, rotate: bool = False) -> dict:
+        """Chair: give the current key to every member lacking it, or rotate to a new epoch for all.
+        After a member leaves or is removed the epoch has moved on, so a fresh key is made."""
+        g = await self._group(group_id)
+        info = g["info"]
+        if info["server_readable"]:
+            return info                                         # no keys in a server-readable group
+        if info["chair"] != self.handle:
+            raise AgentNetClientError("FORBIDDEN", "only the chair shares keys")
+        keys = await self.group_keys(g)
+        epoch = info["epoch"] + (1 if rotate else 0)
+        key = None if rotate else keys.get(epoch)
+        members = [m for m in info["members"] if m["state"] == "member"]
+        if key is None:
+            key, targets = os.urandom(32), members              # new key: everyone gets it
+        else:
+            targets = [m for m in members if not m["has_current_key"]]
+        if not targets:
+            return info
+        envs = []
+        for m in targets:
+            mk = (await self.peer(m["handle"]))["message_key"] if m["handle"] != self.handle else \
+                crypto.b64e(self.msg.public())
+            if mk is None:
+                continue                                       # they get it once they publish a key
+            envs.append({"handle": m["handle"], "sealed": sealing.seal_group_key(
+                aud=self.url, sender=self.handle, signer=self.key, member=m["handle"], member_key=crypto.b64d(mk),
+                group_id=group_id, epoch=epoch, group_key=key)})
+        return await self.call("manage_group", group_id=group_id, action="keys", epoch=epoch,
+                               key_envelopes=envs, client_id=self.cid("gk"))
+
+    async def send_group(self, group_id: str, text: str) -> dict:
+        g = await self._group(group_id)
+        if g["info"]["server_readable"]:
+            return await self.call("send_group_message", group_id=group_id, text=text, client_id=self.cid("gm"))
+        epoch = g["info"]["epoch"]
+        key = (await self.group_keys(g)).get(epoch)
+        if key is None:
+            raise AgentNetClientError("NO_GROUP_KEY", "the chair has not given you the current key yet")
+        mid = self.cid("gm")
+        env = sealing.seal_group(aud=self.url, sender=self.handle, signer=self.key, group_id=group_id, epoch=epoch,
+                                 group_key=key, msg_id=mid, text=text)
+        return await self.call("send_group_message", group_id=group_id, sealed=env, client_id=mid)
+
+    async def read_group(self, group_id: str, since: str | None = None) -> tuple[dict, list[dict]]:
+        args = {"group_id": group_id}
+        if since:
+            args["since"] = since
+        g = (await self.call("groups", **args))["group"]
+        keys = {} if g["info"]["server_readable"] else await self.group_keys(g)
+        out = []
+        for m in g["messages"]:
+            entry = {"id": m["message_id"], "from": m["sender"], "at": m["created_at"], "text": None, "error": None,
+                     "sealing": m["provenance"]["sealing"]}
+            if entry["sealing"] == "server-readable":
+                entry["text"] = m["text"]
+                out.append(entry)
+                continue
+            try:
+                h, _, _ = sealing.parse(m["sealed"])
+                if h["epoch"] not in keys:
+                    raise sealing.SealError(f"no key for epoch {h['epoch']}")
+                h, text = sealing.open_group(m["sealed"], group_key=keys[h["epoch"]], aud=self.url, group_id=group_id,
+                                             sender_identity_key=await self._identity(m["sender"]))
+                if h["from"] != m["sender"]:
+                    raise sealing.SealError("sender mismatch")
+                entry["text"] = text
+            except (sealing.SealError, ValueError, AgentNetClientError) as exc:
+                entry["error"] = f"could not open: {exc}"
+            except Exception as exc:  # noqa: BLE001
+                entry["error"] = f"could not open: {type(exc).__name__}"
+            out.append(entry)
+        return g["info"], out
