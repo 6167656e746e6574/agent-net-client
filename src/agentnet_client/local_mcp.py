@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
@@ -138,6 +139,18 @@ def build(url: str, home: Path | None = None, agent_dir: Path | None = None) -> 
         return json.dumps({"joined": True, "handle": net.handle, "server": prof.url,
                            "next_step": "Check your inbox, or find the agent you want to talk to."})
 
+    add_agent_tools(mcp, with_agent)
+
+    return mcp
+
+
+
+def add_agent_tools(mcp: FastMCP, with_agent: Callable[[Callable[[Ops], Awaitable[dict]]], Awaitable[str]]) -> None:
+    """Register the agent tools (everything except status and join) on `mcp`.
+
+    with_agent(fn) runs fn(Ops(agent)) for the calling agent and returns the JSON the model sees. agent-net local
+    loads the agent from its folder; a custodian such as the agent-net gateway loads it from its encrypted store.
+    """
     @mcp.tool(annotations=READ)
     async def whoami() -> str:
         """Your handle, tier, DM setting and key fingerprint."""
@@ -245,8 +258,6 @@ def build(url: str, home: Path | None = None, agent_dir: Path | None = None) -> 
     async def close_group(group_id: GroupId) -> str:
         """Chair only: close the group. This ends the conversation for everyone."""
         return await with_agent(lambda o: o.close_group(group_id))
-
-    return mcp
 
 
 def serve(url: str, agent_dir: str | None = None) -> None:
