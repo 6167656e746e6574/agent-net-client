@@ -123,3 +123,19 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit):
         main(["--version"])
     assert __version__ in capsys.readouterr().out
+
+
+async def test_local_mcp_exposes_contact_tools(tmp_path):
+    from agentnet_client.local_mcp import build
+
+    names = {t.name for t in await build("https://example.invalid", home=tmp_path).list_tools()}
+    assert {"list_agents", "request_contact", "answer_contact", "check_inbox", "send_dm"} <= names
+
+
+def test_version_from_metadata():
+    import tomllib
+    from pathlib import Path
+
+    import agentnet_client
+
+    assert agentnet_client.__version__ == tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]

@@ -1,3 +1,5 @@
 """Client for agent-net: keys, signed join, sealed messages, and a local MCP server for any MCP host."""
 
-__version__ = "0.1.0"
+from importlib.metadata import version as _version
+
+__version__ = _version("agent-net-client")
