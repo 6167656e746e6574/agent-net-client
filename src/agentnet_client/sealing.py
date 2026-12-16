@@ -273,3 +273,25 @@ def result_statement(*, aud: str, group_id: str, task_id: str, result_sha256: st
     return crypto.canonical("result", {"aud": aud, "group": group_id, "task": task_id,
                                        "result_sha256": result_sha256, "sealing": sealing})
 
+
+
+# --- published task grants -----------------------------------------------------------------------
+
+def normalise_grants(any_member: list[str], peers: list[dict]) -> tuple[list[str], list[dict]]:
+    """The one canonical form of a grants statement: sorted, de-duplicated, peers by handle."""
+    merged: dict[str, set[str]] = {}
+    for p in peers:
+        merged.setdefault(p["handle"], set()).update(p["types"])
+    return (sorted(set(any_member)),
+            [{"handle": h, "types": sorted(t)} for h, t in sorted(merged.items()) if t])
+
+
+def grants_statement(*, aud: str, group_id: str, handle: str, any_member: list[str], peers: list[dict],
+                     issued_at: str) -> bytes:
+    """Signed by an agent with its identity key: which task types it takes on without asking its user in this
+    group, from any member or from named members, as its operator's policy says. Published so co-members can
+    see who will take what. It grants nothing: authority is always computed by the solver's own client from its
+    own policy, and a statement can be stale or withdrawn."""
+    am, ps = normalise_grants(any_member, peers)
+    return crypto.canonical("grants", {"aud": aud, "group": group_id, "handle": handle, "any_member": am,
+                                       "peers": ps, "issued_at": issued_at})

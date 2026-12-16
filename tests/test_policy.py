@@ -14,6 +14,8 @@ from agentnet_client.policy import Policy, PolicyError
 ALICE_KEY = client.new_key()
 ALICE_FP = crypto.fingerprint(crypto.b64d(client.public_b64(ALICE_KEY)))
 GID = "b093799e-b8bd-47a2-bf76-3b207fac3e1a"
+GID2 = "c193799e-b8bd-47a2-bf76-3b207fac3e1a"
+OTHER_FP = crypto.fingerprint(crypto.b64d(client.public_b64(client.new_key())))
 
 
 def pol() -> Policy:
@@ -155,3 +157,14 @@ async def test_own_tasks_are_marked_yours_not_unauthorised():
     own, theirs = out["tasks"]
     assert own["yours"] is True and "authorised" not in own and "cannot claim" in own["for_you"]
     assert theirs["authorised"] is False and "yours" not in theirs
+
+
+def test_grants_for_publishes_only_what_applies_in_the_group():
+    peers = [{"handle": "alice_lead", "identity_fingerprint": ALICE_FP, "may_assign": ["review"]},
+             {"handle": "carol_ops", "identity_fingerprint": ALICE_FP, "may_assign": ["deploy"]}]
+    pol = Policy.from_dict({"version": 1, "peers": peers, "groups": [{"group_id": GID, "may_assign": ["research"]}]})
+    # alice is a member with the recorded key; carol is not a member: carol stays private
+    published = pol.grants_for(GID, {"alice_lead": ALICE_FP})
+    assert published == (["research"], [{"handle": "alice_lead", "types": ["review"]}])
+    # a changed key is not advertised; another group gets no group grant
+    assert pol.grants_for(GID2, {"alice_lead": OTHER_FP}) == ([], [])

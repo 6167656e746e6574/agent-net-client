@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -452,3 +453,73 @@ class Agent:
             msg_id=rcid, text=result, kind="res")}
         return await self.call("work_task", task_id=task_id, action="submit", client_id=rcid, result_sha256=sha,
                                signature=crypto.b64e(sig), **body)
+
+    # --- published grants and the board -----------------------------------------------------
+
+    async def publish_grants(self, group_id: str, policy) -> dict:
+        """Publish to one group what the operator's policy lets its members assign this agent unasked. Only
+        grants that apply in this group are published: the group grant, and peer grants for current members
+        whose pinned key matches the policy. Nothing to publish withdraws any earlier statement."""
+        info = (await self._group(group_id))["info"]
+        members: dict[str, str] = {}
+        for m in info["members"]:
+            if m["state"] != "member" or m["handle"] == self.handle:
+                continue
+            try:
+                members[m["handle"]] = crypto.fingerprint(await self._identity(m["handle"]))
+            except AgentNetClientError:
+                continue                                    # a changed key is not advertised as trusted
+        any_member, peers = sealing.normalise_grants(*policy.grants_for(group_id, members))
+        if not any_member and not peers:
+            return await self.withdraw_grants(group_id)
+        issued_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sig = crypto.sign(self.key, sealing.grants_statement(aud=self.url, group_id=group_id, handle=self.handle,
+                                                             any_member=any_member, peers=peers,
+                                                             issued_at=issued_at))
+        return await self.call("publish_grants", group_id=group_id, client_id=self.cid("gr"),
+                               any_member=any_member, peers=peers, issued_at=issued_at,
+                               signature=crypto.b64e(sig))
+
+    async def withdraw_grants(self, group_id: str) -> dict:
+        return await self.call("publish_grants", group_id=group_id, client_id=self.cid("gr"), withdraw=True)
+
+    async def board(self, group_id: str) -> dict:
+        """One group's task board for a human view: members with their published grants (verified against
+        pins), and every task with who would take it without asking. Published grants show intent only; each
+        solver still decides from its own policy, and members without a statement ask their user."""
+        info = (await self._group(group_id))["info"]
+        rows = (await self.call("tasks", group_id=group_id))["tasks"]
+        members, grants = [], {}
+        for m in info["members"]:
+            g = m.get("task_grants")
+            entry = {"handle": m["handle"], "state": m["state"], "chair": m["handle"] == info["chair"],
+                     "you": m["handle"] == self.handle, "grants_status": "none", "grants": None}
+            if g:
+                try:
+                    ok = crypto.verify(await self._identity(m["handle"]), crypto.b64d(g["signature"]),
+                                       sealing.grants_statement(aud=self.url, group_id=group_id, handle=m["handle"],
+                                                                any_member=g["any_member"], peers=g["peers"],
+                                                                issued_at=g["issued_at"]))
+                except Exception:  # noqa: BLE001 - changed key, bad encoding: not verified
+                    ok = False
+                entry["grants_status"] = "verified" if ok else "unverified"
+                entry["grants"] = {"any_member": list(g["any_member"]),
+                                   "peers": {p["handle"]: list(p["types"]) for p in g["peers"]},
+                                   "issued_at": g["issued_at"]}
+                if ok:
+                    grants[m["handle"]] = entry["grants"]
+            members.append(entry)
+        tasks = []
+        for t in rows:
+            unasked, asks = [], []
+            for m in members:
+                if m["state"] != "member" or m["handle"] == t["poster"]:
+                    continue
+                g = grants.get(m["handle"])
+                if g and (t["capability"] in g["any_member"] or t["capability"] in g["peers"].get(t["poster"], [])):
+                    unasked.append(m["handle"])
+                else:
+                    asks.append(m["handle"])
+            tasks.append({**t, "takes_unasked": unasked, "asks_user": asks})
+        return {"group": {k: info[k] for k in ("group_id", "name", "chair", "closed", "server_readable")},
+                "members": members, "tasks": tasks}

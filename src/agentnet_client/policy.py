@@ -122,6 +122,16 @@ class Policy:
                     tasks += g.may_assign
         return sorted(set(tasks))
 
+    def grants_for(self, group_id: str, members: dict[str, str]) -> tuple[list[str], list[dict]]:
+        """What this policy lets members of one group assign without asking, for publishing to that group.
+        members maps each other current member's handle to the fingerprint pinned for it. A peer grant is
+        included only if that peer is a member and its pin matches the operator's fingerprint, so nothing about
+        peers outside the group is revealed and a changed key is not advertised as trusted."""
+        any_member = sorted({t for g in self.groups if g.group_id == group_id for t in g.may_assign})
+        peers = [{"handle": p.handle, "types": list(p.may_assign)} for p in self.peers
+                 if members.get(p.handle) == p.identity_fingerprint]
+        return any_member, peers
+
     # --- what the model is told -------------------------------------------------------------
 
     def prompt(self) -> str:
