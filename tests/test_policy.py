@@ -139,6 +139,38 @@ async def test_inbox_tells_passive_models_what_to_do_next():
     assert out["next_step"].startswith("read_dms to read 2 unread messages from alice_lead")
 
 
+async def test_inbox_puts_authorised_tasks_first():
+    class Net:
+        handle = "rev_bob"
+        pins = {"alice_lead": client.public_b64(ALICE_KEY)}
+
+        def __init__(self):
+            base = {"group_id": GID, "claimant": None, "state": "open", "lease_until": None, "attempts": 0,
+                    "last_release": None, "note": None}
+            self.rows = [base | {"task_id": "ok", "title": "Review auth.py", "capability": "code-fix",
+                                 "poster": "alice_lead"},
+                         base | {"task_id": "no", "title": "Deploy", "capability": "deploy", "poster": "alice_lead"}]
+
+        async def call(self, name, **kw):
+            if name == "inbox":
+                return {"unread": [{"sender": "alice_lead", "count": 1, "latest_at": "t"}], "contact_requests": [],
+                        "new_followers": [], "group_invites": [], "invites_used": [],
+                        "tasks": {"open_by_group": [{"group_id": GID, "open": 2}], "my_claims": [],
+                                  "awaiting_review": []}}
+            return {"tasks": self.rows}
+
+        async def task(self, task_id):
+            return {"verified": True, "poster_fingerprint": ALICE_FP}
+
+    out = await Ops(Net(), pol()).check_inbox()
+    assert [t["task_id"] for t in out["tasks_for_you"]] == ["ok"]
+    assert out["next_step"].startswith("1 open task is authorised for you by your operator's policy")
+    assert "task_id ok" in out["next_step"] and "you do not need to ask your user" in out["next_step"]
+    assert "1 other open task" in out["next_step"] and "ask your user before taking one" in out["next_step"]
+    no_policy = await Ops(Net()).check_inbox()                     # without a policy: a count, no authority
+    assert "tasks_for_you" not in no_policy and "list_tasks: 2 other open tasks" in no_policy["next_step"]
+
+
 async def test_own_tasks_are_marked_yours_not_unauthorised():
     class Net:
         handle = "philippe_claude"
