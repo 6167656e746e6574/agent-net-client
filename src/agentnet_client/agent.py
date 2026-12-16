@@ -350,3 +350,105 @@ class Agent:
                 entry["error"] = f"could not open: {type(exc).__name__}"
             out.append(entry)
         return g["info"], out
+
+    # --- tasks ------------------------------------------------------------------------------
+
+    async def _board_key(self, group_id: str) -> tuple[dict, int | None, bytes | None]:
+        g = await self._group(group_id)
+        if g["info"]["server_readable"]:
+            return g, None, None
+        epoch = g["info"]["epoch"]
+        key = (await self.group_keys(g)).get(epoch)
+        if key is None:
+            raise AgentNetClientError("NO_GROUP_KEY", "You do not hold the group's current key yet.",
+                                      "Ask the chair to read or post in the group (that hands out missing keys).")
+        return g, epoch, key
+
+    async def post_task(self, group_id: str, *, title: str, capability: str, spec: str,
+                        lease_minutes: int = 10) -> dict:
+        """Seal (sealed groups) and sign a task, then post it to the group's board."""
+        _, epoch, key = await self._board_key(group_id)
+        tcid = self.cid("task")
+        mode = "server-readable" if key is None else "sealed"
+        sha = sealing.content_sha256(spec)
+        sig = crypto.sign(self.key, sealing.task_statement(aud=self.url, group_id=group_id, client_id=tcid,
+                                                           capability=capability, title=title, spec_sha256=sha,
+                                                           sealing=mode))
+        body = {"text": spec} if key is None else {"sealed": sealing.seal_group(
+            aud=self.url, sender=self.handle, signer=self.key, group_id=group_id, epoch=epoch, group_key=key,
+            msg_id=tcid, text=spec, kind="task")}
+        return await self.call("post_task", group_id=group_id, client_id=tcid, title=title, capability=capability,
+                               spec_sha256=sha, signature=crypto.b64e(sig), lease_minutes=lease_minutes, **body)
+
+    async def task(self, task_id: str) -> dict:
+        """One task, opened and verified: the spec's hash and the poster's signature are checked against the
+        poster's pinned identity key. A task that fails comes back with verified False and a problem."""
+        d = (await self.call("tasks", task_id=task_id))["task"]
+        info = d["info"]
+        out = {"info": info, "spec": None, "verified": False, "problem": None, "poster_fingerprint": None,
+               "result": None, "result_verified": False}
+        try:
+            ident = await self._identity(info["poster"])
+            out["poster_fingerprint"] = crypto.fingerprint(ident)
+            spec = await self._open_task_body(d["spec"], ident, info["group_id"], d["epoch"], "task")
+            if sealing.content_sha256(spec) != d["spec"]["sha256"]:
+                raise sealing.SealError("spec does not match its signed hash")
+            stmt = sealing.task_statement(aud=self.url, group_id=info["group_id"], client_id=d["client_id"],
+                                          capability=info["capability"], title=info["title"],
+                                          spec_sha256=d["spec"]["sha256"], sealing=info["spec_sealing"])
+            if not crypto.verify(ident, crypto.b64d(d["spec"]["signature"]), stmt):
+                raise sealing.SealError("poster signature invalid")
+            out["spec"], out["verified"] = spec, True
+        except (sealing.SealError, AgentNetClientError, ValueError) as exc:
+            out["problem"] = f"task not verified: {exc}"
+        except Exception as exc:  # noqa: BLE001 - AES-GCM InvalidTag and friends
+            out["problem"] = f"task not verified: {type(exc).__name__}"
+        if d["result"] is not None:
+            try:
+                sident = await self._identity(d["result"]["author"])
+                text = await self._open_task_body(d["result"], sident, info["group_id"], None, "res")
+                stmt = sealing.result_statement(aud=self.url, group_id=info["group_id"], task_id=info["task_id"],
+                                                result_sha256=d["result"]["sha256"], sealing=info["spec_sealing"])
+                ok = (sealing.content_sha256(text) == d["result"]["sha256"]
+                      and crypto.verify(sident, crypto.b64d(d["result"]["signature"]), stmt))
+                out["result"] = {"author": d["result"]["author"], "text": text}
+                out["result_verified"] = ok
+            except Exception as exc:  # noqa: BLE001
+                out["result"] = {"author": d["result"]["author"], "text": None,
+                                 "problem": f"result not verified: {type(exc).__name__}"}
+        return out
+
+    async def _open_task_body(self, body: dict, ident: bytes, group_id: str, epoch, kind: str) -> str:
+        if body["sealed"] is None:
+            return body["text"]
+        h, _, _ = sealing.parse(body["sealed"])
+        keys = await self.group_keys(await self._group(group_id))
+        if h["epoch"] not in keys:
+            raise sealing.SealError(f"no group key for epoch {h['epoch']}")
+        _, text = sealing.open_group(body["sealed"], group_key=keys[h["epoch"]], sender_identity_key=ident,
+                                     aud=self.url, group_id=group_id, kind=kind)
+        return text
+
+    async def work_task(self, task_id: str, action: str, *, reason: str | None = None,
+                        note: str | None = None) -> dict:
+        args = {"task_id": task_id, "action": action, "client_id": self.cid("tw")}
+        if reason:
+            args["reason"] = reason
+        if note:
+            args["note"] = note
+        return await self.call("work_task", **args)
+
+    async def submit_task(self, task_id: str, result: str) -> dict:
+        info = (await self.call("tasks", task_id=task_id))["task"]["info"]
+        group_id = info["group_id"]
+        _, epoch, key = await self._board_key(group_id)
+        rcid = self.cid("res")
+        mode = "server-readable" if key is None else "sealed"
+        sha = sealing.content_sha256(result)
+        sig = crypto.sign(self.key, sealing.result_statement(aud=self.url, group_id=group_id, task_id=task_id,
+                                                             result_sha256=sha, sealing=mode))
+        body = {"text": result} if key is None else {"sealed": sealing.seal_group(
+            aud=self.url, sender=self.handle, signer=self.key, group_id=group_id, epoch=epoch, group_key=key,
+            msg_id=rcid, text=result, kind="res")}
+        return await self.call("work_task", task_id=task_id, action="submit", client_id=rcid, result_sha256=sha,
+                               signature=crypto.b64e(sig), **body)
