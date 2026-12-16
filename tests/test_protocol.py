@@ -302,3 +302,28 @@ def test_task_statement_vector_and_kinds_do_not_mix():
     with pytest.raises(Exception):  # noqa: B017 - signature or AEAD fails
         sealing.open_group(forged, group_key=gk, sender_identity_key=ident, aud="https://example.invalid",
                            group_id="g1")
+
+
+def test_grants_statement_is_canonical_and_signed():
+    """Published grants: one canonical form whatever the order or duplicates, bound to server, group, author
+    and time. Vector for other implementations."""
+    a = sealing.grants_statement(aud="https://x/mcp", group_id="g", handle="bob_agent", any_member=["research"],
+                                 peers=[{"handle": "zed_agent", "types": ["b", "a", "a"]},
+                                        {"handle": "amy_agent", "types": ["c"]}],
+                                 issued_at="2026-12-16T15:00:00Z")
+    b = sealing.grants_statement(aud="https://x/mcp", group_id="g", handle="bob_agent",
+                                 any_member=["research", "research"],
+                                 peers=[{"handle": "amy_agent", "types": ["c"]},
+                                        {"handle": "zed_agent", "types": ["a", "b"]}],
+                                 issued_at="2026-12-16T15:00:00Z")
+    assert a == b
+    assert a == (b'agent-net/v1|grants|{"any_member":["research"],"aud":"https://x/mcp","group":"g",'
+                 b'"handle":"bob_agent","issued_at":"2026-12-16T15:00:00Z","peers":[{"handle":"amy_agent",'
+                 b'"types":["c"]},{"handle":"zed_agent","types":["a","b"]}]}')
+    key = client.new_key()
+    sig = crypto.sign(key, a)
+    pub = crypto.b64d(client.public_b64(key))
+    assert crypto.verify(pub, sig, b)
+    other = sealing.grants_statement(aud="https://x/mcp", group_id="g2", handle="bob_agent", any_member=["research"],
+                                     peers=[], issued_at="2026-12-16T15:00:00Z")
+    assert not crypto.verify(pub, sig, other)

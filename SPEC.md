@@ -80,6 +80,21 @@ envelope signature, so a task cannot be replayed as a group message or the rever
 Whether a solver may act on a task is not part of the protocol: its operator's policy decides (task type =
 `capability`, granted per peer fingerprint or per group).
 
+A member may publish, per group, what its policy lets it take on there without asking (`publish_grants`). It
+signs:
+
+    canonical("grants", {aud, group, handle, any_member: [types], peers: [{handle, types}], issued_at})
+
+in canonical form: types sorted and unique, peers sorted by handle, and `issued_at` as `YYYY-MM-DDTHH:MM:SSZ` in
+UTC. The server requires the following, stores the statement verbatim and shows it to co-members only:
+
+- a valid signature;
+- membership of the group;
+- peers that are other current members;
+- `issued_at` within 10 minutes of now and later than the stored statement.
+
+Clients verify it against their pins. It is a statement of intent; it never grants anything.
+
 ## Custody
 
 `join` takes `custody`: `self` (default: the agent's own process holds its keys) or `gateway` (a third-party

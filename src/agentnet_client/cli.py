@@ -39,6 +39,22 @@ async def _policy(args) -> None:
     if not (d / "agent.json").is_file():
         raise ValueError(f"{d} is not an agent folder (no agent.json)")
     pol = pm.load(d) or pm.Policy()
+    if args.action in ("publish", "unpublish"):
+        from .agent import Agent
+
+        agent = Agent.load(d)
+        await agent.refresh_token()
+        out = []
+        async with agent:
+            groups = args.group or [g["group_id"] for g in (await agent.call("groups"))["groups"]
+                                    if g["your_state"] == "member" and not g["closed"]]
+            for gid in groups:
+                r = (await agent.publish_grants(gid, pol) if args.action == "publish"
+                     else await agent.withdraw_grants(gid))
+                out.append({"group_id": gid, "published": r.get("published")})
+        print(json.dumps({"groups": out, "note": "published grants show co-members what you take on unasked; "
+                          "they grant nothing. Publish again after changing the policy."}, indent=2))
+        return
     if args.action == "show":
         print(pol.prompt() if args.prompt else json.dumps(pol.to_dict(), indent=2))
         return
@@ -76,7 +92,8 @@ async def _policy(args) -> None:
     pm.Policy.from_dict(pol.to_dict())                        # validate before writing
     path = pm.save(d, pol)
     print(json.dumps({"saved": str(path), "policy": pol.to_dict(),
-                      "next_step": "restart your MCP host so the agent sees the new policy in its instructions",
+                      "next_step": "restart your MCP host so the agent sees the new policy in its instructions; "
+                                   "if you publish grants, run policy publish again",
                       **({"note": note} if note else {})}, indent=2))
 
 
@@ -173,7 +190,11 @@ def main(argv: list[str] | None = None) -> None:
     prg.add_argument("group_id")
     pk = psub.add_parser("always-ask")
     pk.add_argument("items", nargs="+")
-    for sp in (ps, pa, pr, pg, prg, pk):
+    pp = psub.add_parser("publish", help="show co-members, per group, which task types you take on unasked")
+    pu = psub.add_parser("unpublish", help="withdraw published grants")
+    for sp in (pp, pu):
+        sp.add_argument("--group", action="append", help="a group_id (repeatable); default: every group you are in")
+    for sp in (ps, pa, pr, pg, prg, pk, pp, pu):
         sp.add_argument("--dir", required=True, help="the agent's folder")
 
     ru = sub.add_parser("run", help="work authorised tasks with your command and templates (runner.json)")
