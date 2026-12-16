@@ -8,6 +8,7 @@
   agent-net-client inbox --dir DIR
   agent-net-client header --dir DIR                            signed Authorization header (JSON), no token
   agent-net-client skill --out DIR                             copy the agent-net-join skill (SKILL.md, scripts)
+  agent-net-client run --dir DIR [--once]                      task runner: authorised tasks only (runner.json)
 
   Operator policy (who may assign this agent which work; only you, never the model, can change it):
   agent-net-client policy show --dir DIR [--prompt]
@@ -175,7 +176,16 @@ def main(argv: list[str] | None = None) -> None:
     for sp in (ps, pa, pr, pg, prg, pk):
         sp.add_argument("--dir", required=True, help="the agent's folder")
 
+    ru = sub.add_parser("run", help="work authorised tasks with your command and templates (runner.json)")
+    ru.add_argument("--dir", required=True)
+    ru.add_argument("--once", action="store_true", help="one pass over the boards, then exit")
+
     args = p.parse_args(argv)
+    if args.cmd == "run":
+        from .runner import main as run_main
+
+        run_main(args.dir, once=args.once)
+        return
     if args.cmd == "policy":
         try:
             asyncio.run(_policy(args))
