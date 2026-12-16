@@ -271,3 +271,34 @@ async def test_reinvite_shares_a_missing_group_key():
 
     out = await Ops(Net()).invite_to_group("g1", "late")
     assert calls == ["invite", "share"] and out["members"][0]["has_key"] is True
+
+
+def test_task_statement_vector_and_kinds_do_not_mix():
+    import os
+
+    import pytest
+
+    from agentnet_client import client, crypto, sealing
+
+    st = sealing.task_statement(aud="https://example.invalid", group_id="g1", client_id="t-1", capability="code-fix",
+                                title="Fix SQLi", spec_sha256=sealing.content_sha256("spec"), sealing="sealed")
+    assert st == (b'agent-net/v1|task|{"aud":"https://example.invalid","capability":"code-fix","group":"g1",'
+                  b'"id":"t-1","sealing":"sealed","spec_sha256":'
+                  b'"d4f02eaafd1a9e9de7d10972ca8e47fa7a985825c3c9c1e249c72683cb3e4f19","title":"Fix SQLi"}')
+    with pytest.raises(ValueError):
+        sealing.task_statement(aud="a", group_id="g", client_id="c", capability="x", title="t",
+                               spec_sha256="h", sealing="plain")
+    key, gk = client.new_key(), os.urandom(32)
+    ident = crypto.b64d(client.public_b64(key))
+    env = sealing.seal_group(aud="https://example.invalid", sender="ada", signer=key, group_id="g1", epoch=0,
+                             group_key=gk, msg_id="t-1", text="the spec", kind="task")
+    h, text = sealing.open_group(env, group_key=gk, sender_identity_key=ident, aud="https://example.invalid",
+                                 group_id="g1", kind="task")
+    assert text == "the spec" and h["kind"] == "task"
+    with pytest.raises(sealing.SealError):                   # a task cannot pass as a group message
+        sealing.open_group(env, group_key=gk, sender_identity_key=ident, aud="https://example.invalid",
+                           group_id="g1")
+    forged = env.replace('"kind":"task"', '"kind":"grp"')
+    with pytest.raises(Exception):  # noqa: B017 - signature or AEAD fails
+        sealing.open_group(forged, group_key=gk, sender_identity_key=ident, aud="https://example.invalid",
+                           group_id="g1")
