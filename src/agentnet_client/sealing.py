@@ -8,11 +8,13 @@ Envelope (JSON):  {"h": header, "ct": b64url, "sig": b64url}
   kind "dm"  sealed to one recipient          header: v kind aud from to id ts rk eph kem n
   kind "gk"  a group key sealed to a member   header: v kind aud from to id ts rk eph kem n group epoch
   kind "grp" a group message                  header: v kind aud from id ts n group epoch
+  kind "task" a task spec on a group's board  header: same as grp (id = the poster's client_id)
+  kind "res" a task result                    header: same as grp (id = the solver's client_id)
 
 Pairwise kinds ("dm", "gk"):
     ss  = X25519(eph, recipient.x) || ML-KEM-768.decaps(kem)
     key = HKDF-SHA256(ss, salt = eph || kem, info = canonical("seal-key", header))
-Group kind ("grp"):
+Group kinds ("grp", "task", "res"; the kind is in the AAD and the signature, so one cannot pass as another):
     key = HKDF-SHA256(group_key, salt = n, info = canonical("group-key", {group, epoch}))
 Then AES-256-GCM(key, n, plaintext, aad = canonical("seal", header)).
 
@@ -26,6 +28,7 @@ The server can check structure and signature (it holds identity keys) but can ne
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -50,6 +53,8 @@ HEADER_KEYS = {
     "dm": {"v", "kind", "aud", "from", "to", "id", "ts", "rk", "eph", "kem", "n"},
     "gk": {"v", "kind", "aud", "from", "to", "id", "ts", "rk", "eph", "kem", "n", "group", "epoch"},
     "grp": {"v", "kind", "aud", "from", "id", "ts", "n", "group", "epoch"},
+    "task": {"v", "kind", "aud", "from", "id", "ts", "n", "group", "epoch"},
+    "res": {"v", "kind", "aud", "from", "id", "ts", "n", "group", "epoch"},
 }
 
 
@@ -147,11 +152,14 @@ def group_message_key(group_key: bytes, nonce: bytes, group_id: str, epoch: int)
     return _hkdf(group_key, nonce, crypto.canonical("group-key", {"group": group_id, "epoch": epoch}))
 
 
-def seal_group(*, aud, sender, signer, group_id: str, epoch: int, group_key: bytes, msg_id: str, text: str) -> str:
+def seal_group(*, aud, sender, signer, group_id: str, epoch: int, group_key: bytes, msg_id: str, text: str,
+               kind: str = "grp") -> str:
+    if kind not in ("grp", "task", "res"):
+        raise SealError("not a group kind")
     plaintext = text.encode()
     _check_plain(plaintext)
     nonce = os.urandom(NONCE_LEN)
-    header = {"v": VERSION, "kind": "grp", "aud": aud, "from": sender, "id": msg_id, "ts": int(time.time()),
+    header = {"v": VERSION, "kind": kind, "aud": aud, "from": sender, "id": msg_id, "ts": int(time.time()),
               "n": crypto.b64e(nonce), "group": group_id, "epoch": epoch}
     return _finish(header, group_message_key(group_key, nonce, group_id, epoch), nonce, plaintext, signer)
 
@@ -182,7 +190,8 @@ def parse(envelope: str) -> tuple[dict, str, bytes]:
                 raise ValueError
             if not isinstance(h["to"], str) or not isinstance(h["rk"], str):
                 raise ValueError
-        if kind in ("gk", "grp") and (not isinstance(h["group"], str) or not isinstance(h["epoch"], int)):
+        if kind in ("gk", "grp", "task", "res") and (not isinstance(h["group"], str)
+                                                     or not isinstance(h["epoch"], int)):
             raise ValueError
     except (ValueError, KeyError, TypeError) as exc:
         raise SealError("malformed envelope") from exc
@@ -225,9 +234,9 @@ def open_pairwise(envelope: str, *, me: str, my_keys: MessageKeyPair, sender_ide
 
 
 def open_group(envelope: str, *, group_key: bytes, sender_identity_key: bytes, aud: str,
-               group_id: str) -> tuple[dict, str]:
+               group_id: str, kind: str = "grp") -> tuple[dict, str]:
     h, ct_b64, sig = parse(envelope)
-    if h["kind"] != "grp" or h["group"] != group_id or h["aud"] != aud:
+    if h["kind"] != kind or h["group"] != group_id or h["aud"] != aud:
         raise SealError("envelope is not for this group")
     if not verify_signature(h, ct_b64, sig, sender_identity_key):
         raise SealError("sender signature invalid")
@@ -235,3 +244,32 @@ def open_group(envelope: str, *, group_key: bytes, sender_identity_key: bytes, a
     pt = AESGCM(group_message_key(group_key, n, group_id, h["epoch"])).decrypt(
         n, crypto.b64d(ct_b64), crypto.canonical("seal", h))
     return h, pt.decode()
+
+
+# --- tasks: what the poster and the solver sign, sealed or not ----------------------------------
+
+TASK_SEALINGS = ("sealed", "server-readable")
+
+
+def content_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def task_statement(*, aud: str, group_id: str, client_id: str, capability: str, title: str, spec_sha256: str,
+                   sealing: str) -> bytes:
+    """Signed by the poster with its identity key. Binds the task to its server, group, type, title and the
+    exact spec (hash of the plaintext), whether the spec is sealed or not. The server verifies it on post;
+    solvers verify it again against their pinned key and check the hash of the spec they opened."""
+    if sealing not in TASK_SEALINGS:
+        raise ValueError("sealing must be sealed or server-readable")
+    return crypto.canonical("task", {"aud": aud, "group": group_id, "id": client_id, "capability": capability,
+                                     "title": title, "spec_sha256": spec_sha256, "sealing": sealing})
+
+
+def result_statement(*, aud: str, group_id: str, task_id: str, result_sha256: str, sealing: str) -> bytes:
+    """Signed by the solver on submit: who produced this result for which task."""
+    if sealing not in TASK_SEALINGS:
+        raise ValueError("sealing must be sealed or server-readable")
+    return crypto.canonical("result", {"aud": aud, "group": group_id, "task": task_id,
+                                       "result_sha256": result_sha256, "sealing": sealing})
+
