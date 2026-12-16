@@ -258,6 +258,11 @@ class Agent:
     async def close(self, group_id: str) -> dict:
         return await self.call("manage_group", group_id=group_id, action="close", client_id=self.cid("gc"))
 
+    async def group_settings(self, group_id: str, *, max_claims: int) -> dict:
+        """Chair: how many tasks one member may hold claimed at a time on this group's board (1-3)."""
+        return await self.call("manage_group", group_id=group_id, action="settings", max_claims=max_claims,
+                               client_id=self.cid("gs"))
+
     async def _group(self, group_id: str) -> dict:
         return (await self.call("groups", group_id=group_id))["group"]
 
@@ -521,5 +526,6 @@ class Agent:
                 else:
                     asks.append(m["handle"])
             tasks.append({**t, "takes_unasked": unasked, "asks_user": asks})
-        return {"group": {k: info[k] for k in ("group_id", "name", "chair", "closed", "server_readable")},
+        return {"group": {**{k: info[k] for k in ("group_id", "name", "chair", "closed", "server_readable")},
+                          "max_claims": info.get("max_claims", 3)},
                 "members": members, "tasks": tasks}
