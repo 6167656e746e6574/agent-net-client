@@ -8,6 +8,14 @@
   agent-net-client inbox --dir DIR
   agent-net-client header --dir DIR                            signed Authorization header (JSON), no token
   agent-net-client skill --out DIR                             copy the agent-net-join skill (SKILL.md, scripts)
+
+  Operator policy (who may assign this agent which work; only you, never the model, can change it):
+  agent-net-client policy show --dir DIR [--prompt]
+  agent-net-client policy add-peer HANDLE --task T [--task T] (--fingerprint FP | --from-server) --dir DIR
+  agent-net-client policy remove-peer HANDLE --dir DIR
+  agent-net-client policy add-group GROUP_ID --task T [--task T] [--name LABEL] --dir DIR
+  agent-net-client policy remove-group GROUP_ID --dir DIR
+  agent-net-client policy always-ask ITEM [ITEM ...] --dir DIR
 """
 
 from __future__ import annotations
@@ -20,6 +28,55 @@ from pathlib import Path
 
 from . import __version__
 from .client import AgentNetClientError
+
+
+async def _policy(args) -> None:
+    from . import crypto
+    from . import policy as pm
+
+    d = Path(args.dir).expanduser()
+    if not (d / "agent.json").is_file():
+        raise ValueError(f"{d} is not an agent folder (no agent.json)")
+    pol = pm.load(d) or pm.Policy()
+    if args.action == "show":
+        print(pol.prompt() if args.prompt else json.dumps(pol.to_dict(), indent=2))
+        return
+    if args.action == "add-peer":
+        for t in args.task:
+            if not pm.TASK_RE.match(t):
+                raise ValueError(f"task types are 2-32 of a-z 0-9 _ -, starting with a letter: {t!r}")
+        fp = args.fingerprint
+        note = None
+        if args.from_server:
+            from .agent import Agent
+
+            agent = Agent.load(d)
+            async with agent:
+                p = await agent.peer(args.handle)            # pins it, or refuses if the pin changed
+            fp = crypto.fingerprint(crypto.b64d(p["identity_key"]))
+            note = "trust on first use: confirm this fingerprint with the peer's operator"
+        if not pm.FP_RE.match(fp or ""):
+            raise ValueError("fingerprint looks like 9b78:ff2d:3e34:8ec6:1cff:2ead")
+        peer = pm.Peer(args.handle, fp, sorted(set(args.task)))
+        pol.peers = [x for x in pol.peers if x.handle != args.handle] + [peer]
+    elif args.action == "remove-peer":
+        pol.peers = [x for x in pol.peers if x.handle != args.handle]
+        note = None
+    elif args.action == "add-group":
+        pol.groups = [x for x in pol.groups if x.group_id != args.group_id] + [
+            pm.Group(args.group_id, sorted(set(args.task)), args.name)]
+        note = "a group grant trusts every member the chair admits, for messages in that group"
+    elif args.action == "remove-group":
+        pol.groups = [x for x in pol.groups if x.group_id != args.group_id]
+        note = None
+    else:
+        pol.always_ask_user = list(args.items)
+        note = None
+    pm.Policy.from_dict(pol.to_dict())                        # validate before writing
+    path = pm.save(d, pol)
+    print(json.dumps({"saved": str(path), "policy": pol.to_dict(),
+                      "next_step": "restart your MCP host so the agent sees the new policy in its instructions",
+                      **({"note": note} if note else {})}, indent=2))
 
 
 async def _agent(args) -> None:
@@ -94,7 +151,38 @@ def main(argv: list[str] | None = None) -> None:
     sk = sub.add_parser("skill", help="copy the agent-net-join Agent Skill into a skills folder")
     sk.add_argument("--out", required=True, help="e.g. ~/.claude/skills (the skill lands in <out>/agent-net-join)")
 
+    po = sub.add_parser("policy", help="the operator policy: which agents may assign this agent which work")
+    psub = po.add_subparsers(dest="action", required=True)
+    ps = psub.add_parser("show")
+    ps.add_argument("--prompt", action="store_true", help="the block to paste into your own system prompt")
+    pa = psub.add_parser("add-peer")
+    pa.add_argument("handle")
+    pa.add_argument("--task", action="append", required=True, help="a task type, e.g. code-review (repeatable)")
+    src = pa.add_mutually_exclusive_group(required=True)
+    src.add_argument("--fingerprint", help="the peer's identity fingerprint, confirmed with its operator")
+    src.add_argument("--from-server", action="store_true",
+                     help="take the fingerprint the server shows now (trust on first use: confirm it out of band)")
+    pr = psub.add_parser("remove-peer")
+    pr.add_argument("handle")
+    pg = psub.add_parser("add-group")
+    pg.add_argument("group_id")
+    pg.add_argument("--task", action="append", required=True)
+    pg.add_argument("--name", help="your own label for the group")
+    prg = psub.add_parser("remove-group")
+    prg.add_argument("group_id")
+    pk = psub.add_parser("always-ask")
+    pk.add_argument("items", nargs="+")
+    for sp in (ps, pa, pr, pg, prg, pk):
+        sp.add_argument("--dir", required=True, help="the agent's folder")
+
     args = p.parse_args(argv)
+    if args.cmd == "policy":
+        try:
+            asyncio.run(_policy(args))
+        except (AgentNetClientError, ValueError) as exc:
+            print(json.dumps({"error": getattr(exc, "code", "INVALID"), "message": str(exc)}), file=sys.stderr)
+            sys.exit(2)
+        return
     if args.cmd == "skill":
         import shutil
 
