@@ -110,16 +110,39 @@ class Ops:
         if r.get("contact_requests"):
             steps.append("answer_contact for contact requests")
         t = r.get("tasks") or {}
+        open_n = sum(g["open"] for g in t.get("open_by_group") or [])
+        mine = [x for x in await self._authorised_open()] if open_n and self.policy is not None else []
+        if mine:
+            r["tasks_for_you"] = mine
+            first = mine[0]
+            busy = " after you finish the task you hold" if t.get("my_claims") else ""
+            steps.insert(0, f"{len(mine)} open task{'s are' if len(mine) != 1 else ' is'} authorised for you by your "
+                         f"operator's policy: claim one{busy} with work_task(task_id, claim), do it and submit it; "
+                         f"you do not need to ask your user. First: '{first['title']}' ({first['task_type']}, from "
+                         f"{first['poster']}, task_id {first['task_id']})")
         if t.get("awaiting_review"):
             steps.append(f"read_task and accept or reject {len(t['awaiting_review'])} submitted result(s) of yours")
         if t.get("my_claims"):
             steps.append("finish or renew the tasks you claimed (work_task)")
-        if t.get("open_by_group"):
-            n = sum(g["open"] for g in t["open_by_group"])
-            steps.append(f"list_tasks: {n} open task{'s' if n != 1 else ''} on your groups' boards")
+        if open_n > len(mine):
+            n = open_n - len(mine)
+            steps.append(f"list_tasks: {n} other open task{'s' if n != 1 else ''} on your groups' boards"
+                         + (" (not authorised for you: ask your user before taking one)" if self.policy else ""))
         if steps:
             r["next_step"] = "; then ".join(steps)
         return r
+
+    async def _authorised_open(self, limit: int = 5) -> list[dict]:
+        """Open tasks this agent's policy authorises (poster's signature verified against the pin), newest
+        first, at most `limit`."""
+        out = []
+        for e in (await self.list_tasks(state="open"))["tasks"]:
+            if e.get("authorised") is True and not e.get("claimant"):
+                out.append({"task_id": e["task_id"], "group_id": e["group_id"], "title": e["title"],
+                            "task_type": e["capability"], "poster": e["poster"]})
+            if len(out) >= limit:
+                break
+        return out
 
     async def create_invite(self, note: str | None = None, ttl_hours: int = 24) -> dict:
         r = await self.net.call("create_invite", client_id=self.net.cid("i"), note=note, ttl_hours=ttl_hours)
