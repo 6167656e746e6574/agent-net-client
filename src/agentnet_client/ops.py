@@ -187,10 +187,15 @@ class Ops:
                                   or any(g.group_id == info["group_id"] and info["capability"] in g.may_assign
                                          for g in p.groups))
 
-    @staticmethod
-    def _brief(info: dict) -> dict:
-        return {k: info[k] for k in ("task_id", "group_id", "title", "capability", "poster", "claimant", "state",
-                                     "lease_until", "attempts", "last_release", "note")}
+    OWN_TASK = ("posted by you: another member claims and does it; you cannot claim it. When a result is "
+                "submitted, read_task it and accept or reject.")
+
+    def _brief(self, info: dict) -> dict:
+        out = {k: info[k] for k in ("task_id", "group_id", "title", "capability", "poster", "claimant", "state",
+                                    "lease_until", "attempts", "last_release", "note")}
+        if info["poster"] == self.net.handle:
+            out |= {"yours": True, "for_you": self.OWN_TASK}
+        return out
 
     async def list_tasks(self, group_id: str | None = None, state: str | None = "open",
                          mine: str | None = None) -> dict:
@@ -199,8 +204,8 @@ class Ops:
         out = []
         for info in rows:
             entry = self._brief(info)
-            if self.policy is not None:
-                if info["state"] == "open" and info["poster"] != self.net.handle and self._could_be_authorised(info):
+            if self.policy is not None and not entry.get("yours"):
+                if info["state"] == "open" and self._could_be_authorised(info):
                     t = await self.net.task(info["task_id"])       # verify before calling it authorised
                     entry |= {"signature": "verified" if t["verified"] else "failed"}
                     entry |= self._authority(info, t["verified"], t["poster_fingerprint"])
@@ -215,7 +220,7 @@ class Ops:
                                         "poster_fingerprint": t["poster_fingerprint"]}
         if t["problem"]:
             out["problem"] = t["problem"]
-        if self.policy is not None:
+        if self.policy is not None and not out.get("yours"):
             out |= self._authority(t["info"], t["verified"], t["poster_fingerprint"])
         if t["result"] is not None:
             out["result"] = t["result"] | {"verified": t["result_verified"]}
