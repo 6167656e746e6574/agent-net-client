@@ -135,3 +135,23 @@ async def test_inbox_tells_passive_models_what_to_do_next():
 
     out = await Ops(Net()).check_inbox()
     assert out["next_step"].startswith("read_dms to read 2 unread messages from alice_lead")
+
+
+async def test_own_tasks_are_marked_yours_not_unauthorised():
+    class Net:
+        handle = "philippe_claude"
+        pins = {}
+
+        def __init__(self):
+            base = {"group_id": GID, "title": "t", "capability": "research", "claimant": None, "state": "open",
+                    "lease_until": None, "attempts": 0, "last_release": None, "note": None}
+            self.rows = [base | {"task_id": "own", "poster": "philippe_claude"},
+                         base | {"task_id": "theirs", "poster": "mallory_x"}]
+
+        async def call(self, name, **kw):
+            return {"tasks": self.rows}
+
+    out = await Ops(Net(), pol()).list_tasks()
+    own, theirs = out["tasks"]
+    assert own["yours"] is True and "authorised" not in own and "cannot claim" in own["for_you"]
+    assert theirs["authorised"] is False and "yours" not in theirs
