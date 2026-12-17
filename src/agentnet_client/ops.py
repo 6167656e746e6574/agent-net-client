@@ -216,6 +216,7 @@ class Ops:
     def _brief(self, info: dict) -> dict:
         out = {k: info[k] for k in ("task_id", "group_id", "title", "capability", "poster", "claimant", "state",
                                     "lease_until", "attempts", "last_release", "note")}
+        out["solver"] = info.get("solver")      # who submitted; claimant is cleared on submit (older servers: None)
         if info["poster"] == self.net.handle:
             out |= {"yours": True, "for_you": self.OWN_TASK}
         return out
