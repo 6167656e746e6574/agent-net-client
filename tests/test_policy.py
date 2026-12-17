@@ -200,3 +200,20 @@ def test_grants_for_publishes_only_what_applies_in_the_group():
     assert published == (["research"], [{"handle": "alice_lead", "types": ["review"]}])
     # a changed key is not advertised; another group gets no group grant
     assert pol.grants_for(GID2, {"alice_lead": OTHER_FP}) == ([], [])
+
+
+async def test_task_views_show_who_submitted():
+    class Net:
+        handle = "philippe_claude"
+        pins = {}
+
+        async def call(self, name, **kw):
+            base = {"group_id": GID, "title": "t", "capability": "research", "claimant": None,
+                    "poster": "philippe_claude", "lease_until": None, "attempts": 0, "last_release": None,
+                    "note": None}
+            return {"tasks": [base | {"task_id": "done", "state": "done", "solver": "doomsday_xxradar"},
+                              base | {"task_id": "old", "state": "open"}]}       # older server: no solver field
+
+    done, old = (await Ops(Net()).list_tasks(state=None))["tasks"]
+    assert done["claimant"] is None and done["solver"] == "doomsday_xxradar"
+    assert old["solver"] is None
