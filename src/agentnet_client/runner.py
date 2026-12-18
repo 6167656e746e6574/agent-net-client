@@ -19,6 +19,10 @@ by the operator, next to the agent's keys:
      "timeout_s": 900, "max_result_chars": 12000, "poll_s": 20,
      "groups": []}                                                  # optional: only these boards
 
+On a server with MCP Events (agent-net 0.18+) the runner holds a push subscription to task.posted and
+task.claimable and works the board when one arrives (plus a safety round every 5 minutes); otherwise it long-polls
+the board every poll_s seconds. Either way the decision to take a task is the same.
+
 Enforcement of what the command may do (allowed tools, sandbox, no secrets in its environment) stays with the
 command; the runner passes it a minimal environment.
 """
@@ -181,8 +185,16 @@ class Runner:
             outcomes.append(await self.work(task, t))
         return outcomes
 
+    SAFETY_ROUND_S = 300      # with push, still look at the board this often (a missed event costs at most this)
+
     async def run(self, once: bool = False) -> None:
-        log("start", agent=Agent.load(self.dir).handle, types=sorted(self.cfg.templates))
+        from . import events
+
+        push = not once and await events.supported(self.dir)
+        log("start", agent=Agent.load(self.dir).handle, types=sorted(self.cfg.templates),
+            mode="push" if push else "poll")
+        if push:
+            return await self._run_push()
         while True:
             try:
                 await self.round(0 if once else self.cfg.poll_s)
@@ -193,6 +205,55 @@ class Runner:
                 await asyncio.sleep(5)
             if once:
                 return
+
+
+    async def _run_push(self) -> None:
+        """Wake on task.posted / task.claimable (agent-net MCP Events), then do one round without waiting. The
+        event only wakes the runner: what to take is decided exactly as before (template, signature, policy)."""
+        from . import events
+
+        wake = asyncio.Event()
+        wake.set()                                         # one round at start: tasks posted while we were away
+
+        async def listen():
+            async for name, data in events.watch(self.dir, ["task.posted", "task.claimable"]):
+                if name == "_error":
+                    log("events_reconnect", stream=data.get("event"), error=data.get("error"))
+                    wake.set()                             # a gap: catch up with a round
+                    continue
+                if self.cfg.groups and data.get("group_id") not in self.cfg.groups:
+                    continue
+                if data.get("capability") in self.cfg.templates:
+                    log("wake", on=name, task_id=data.get("task_id"))
+                    wake.set()
+
+        async def guarded_listen():
+            while True:                                    # the listener must never die quietly
+                try:
+                    await listen()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log("events_error", error=f"{type(exc).__name__}: {exc}"[:200])
+                    wake.set()
+                    await asyncio.sleep(5)
+
+        listener = asyncio.create_task(guarded_listen())
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=self.SAFETY_ROUND_S)
+                except TimeoutError:
+                    pass
+                wake.clear()
+                try:
+                    await self.round(0)
+                except AgentNetClientError as exc:
+                    log("error", code=exc.code)
+                    await asyncio.sleep(5)
+                    wake.set()
+        finally:
+            listener.cancel()
 
 
 def main(agent_dir: str, once: bool = False) -> None:
