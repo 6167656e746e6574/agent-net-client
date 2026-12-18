@@ -12,11 +12,12 @@ resolution-markers = [
 
 [[package]]
 name = "agent-net-client"
-version = "0.10.2"
+version = "0.11.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "fastmcp" },
+    { name = "fastmcp-events" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic" },
@@ -33,6 +34,7 @@ dev = [
 requires-dist = [
     { name = "cryptography", specifier = ">=46" },
     { name = "fastmcp", specifier = ">=4.2,<5" },
+    { name = "fastmcp-events", specifier = ">=4.2.9,<5" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "pydantic", specifier = ">=2.9" },
@@ -164,7 +166,7 @@ name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'" },
+    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
 wheels = [
@@ -405,6 +407,18 @@ wheels = [
 ]
 
 [[package]]
+name = "fastmcp-events"
+version = "4.2.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "fastmcp-slim", extra = ["mcp"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/22/53/7500919055639d1e4bf30bdd5ea00c28bc3c43ac2a065fba78b72eb70434/fastmcp_events-4.2.9.tar.gz", hash = "sha256:4aac6fea1583cde88f64b713bd63e227eaf5594ed0f21507c978c0961a426b2e", size = 43592, upload-time = "2026-12-12T00:19:07.881Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/63/a5/a403302aaaf96b50484790d91e55843162a3f37394d1f80d89b5e4132f20/fastmcp_events-4.2.9-py3-none-any.whl", hash = "sha256:a3e6ecec7ccfc3674bf9bcdaa938de7279c1e6304d0e1815550f26fccf2122f1", size = 51411, upload-time = "2026-12-12T00:19:06.911Z" },
+]
+
+[[package]]
 name = "fastmcp-slim"
 version = "4.2.9"
 source = { registry = "https://pypi.org/simple" }
@@ -430,6 +444,14 @@ client = [
     { name = "mcp" },
     { name = "opentelemetry-api" },
     { name = "py-key-value-aio", extra = ["filetree", "memory"] },
+    { name = "pyyaml" },
+    { name = "starlette" },
+]
+mcp = [
+    { name = "exceptiongroup" },
+    { name = "httpx2" },
+    { name = "mcp" },
+    { name = "opentelemetry-api" },
     { name = "pyyaml" },
     { name = "starlette" },
 ]
