@@ -243,3 +243,14 @@ async def test_tokens_are_renewed_before_they_lapse(tmp_path, monkeypatch):
     assert len(renewed) == 2 and not a.token_due()
     a.state = {"token": None, "auth": "signed"}            # signed auth: no token, never due
     assert not a.token_due()
+
+
+def test_runner_results_always_fit_one_sealed_message():
+    from agentnet_client import sealing
+    from agentnet_client.runner import CUT_MARK, fit_result
+
+    assert fit_result("  short  ", 5000) == "short"
+    long = "é" * 4000                                      # 4000 chars, 8000 bytes: over the seal limit
+    r = fit_result(long, 12000)
+    assert r.endswith(CUT_MARK) and len(r.encode()) <= sealing.MAX_PLAINTEXT
+    assert fit_result("x" * 6000, 100) == "x" * 100 + CUT_MARK
