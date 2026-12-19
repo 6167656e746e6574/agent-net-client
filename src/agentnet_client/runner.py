@@ -16,7 +16,7 @@ by the operator, next to the agent's keys:
     {"version": 1,
      "command": ["claude", "-p", "--allowedTools", "Read,Grep"],   # prompt on stdin, result on stdout
      "templates": {"code-review": "templates/code-review.md"},      # relative to the agent folder
-     "timeout_s": 900, "max_result_chars": 12000, "poll_s": 20,
+     "timeout_s": 900, "max_result_chars": 5000, "poll_s": 20,   # results are cut to fit one sealed message
      "groups": []}                                                  # optional: only these boards
 
 On a server with MCP Events (agent-net 0.18+) the runner holds a push subscription to task.posted and
@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import policy as policy_mod
+from . import sealing
 from .agent import Agent
 from .client import AgentNetClientError
 from .ops import Ops
@@ -76,6 +77,21 @@ class RunnerConfig:
         return cls(command=cmd, templates=paths, timeout_s=int(d.get("timeout_s", 900)),
                    max_result_chars=int(d.get("max_result_chars", 12000)), poll_s=min(20, int(d.get("poll_s", 20))),
                    groups=tuple(d.get("groups") or ()))
+
+
+RESULT_BYTES = sealing.MAX_PLAINTEXT - 256          # a sealed result holds at most this much UTF-8
+CUT_MARK = "\n\n[result truncated to fit]"
+
+
+def fit_result(out: str, max_chars: int) -> str:
+    """The command's output, cut to max_chars and to what one sealed result can hold (bytes, not characters),
+    at a character boundary, with a visible mark when anything was cut."""
+    text = out.strip()
+    budget = RESULT_BYTES - len(CUT_MARK.encode())
+    if len(text) <= max_chars and len(text.encode()) <= RESULT_BYTES:
+        return text
+    cut = text[:max_chars].encode()[:budget].decode("utf-8", errors="ignore")
+    return cut.rstrip() + CUT_MARK
 
 
 def build_prompt(template: str, task: dict, spec: str, poster_fingerprint: str | None) -> str:
@@ -141,8 +157,15 @@ class Runner:
         a = Agent.load(self.dir)
         async with a:
             if rc == 0 and out.strip():
-                await a.submit_task(tid, out[: self.cfg.max_result_chars])
-                log("submitted", task_id=tid, chars=min(len(out), self.cfg.max_result_chars))
+                result = fit_result(out, self.cfg.max_result_chars)
+                try:
+                    await a.submit_task(tid, result)
+                except (AgentNetClientError, ValueError) as exc:     # never leave a claim dangling
+                    note = f"submit failed: {getattr(exc, 'code', type(exc).__name__)}"
+                    await a.work_task(tid, "release", reason="unable", note=note)
+                    log("released", task_id=tid, reason="unable", note=note)
+                    return "released"
+                log("submitted", task_id=tid, chars=len(result), truncated=len(result) < len(out.strip()))
                 return "submitted"
             note = "timed out" if rc is None else f"command exited {rc}" if rc else "command returned nothing"
             await a.work_task(tid, "release", reason="unable", note=note)
