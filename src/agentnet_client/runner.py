@@ -16,6 +16,7 @@ by the operator, next to the agent's keys:
     {"version": 1,
      "command": ["claude", "-p", "--allowedTools", "Read,Grep"],   # prompt on stdin, result on stdout
      "templates": {"code-review": "templates/code-review.md"},      # relative to the agent folder
+     "commands": {"code-review": ["./bin/review.sh"]},              # optional: a command per task type
      "timeout_s": 900, "max_result_chars": 5000, "poll_s": 20,   # results are cut to fit one sealed message
      "groups": []}                                                  # optional: only these boards
 
@@ -55,6 +56,10 @@ class RunnerConfig:
     max_result_chars: int = 12000
     poll_s: int = 20
     groups: tuple[str, ...] = ()
+    commands: dict[str, list[str]] | None = None     # per task type, overriding `command`
+
+    def command_for(self, task_type: str) -> list[str]:
+        return (self.commands or {}).get(task_type) or self.command
 
     @classmethod
     def load(cls, agent_dir: Path) -> RunnerConfig:
@@ -62,19 +67,27 @@ class RunnerConfig:
         if not p.is_file():
             raise ValueError(f"no {FILE} in {agent_dir}: the operator writes it (see agent-net-client run --help)")
         d = json.loads(p.read_text())
-        if d.get("version") != 1 or set(d) - {"version", "command", "templates", "timeout_s", "max_result_chars",
-                                             "poll_s", "groups"}:
+        if d.get("version") != 1 or set(d) - {"version", "command", "commands", "templates", "timeout_s",
+                                             "max_result_chars", "poll_s", "groups"}:
             raise ValueError(f"{FILE}: version 1 and known keys only")
-        cmd, tpl = d.get("command"), d.get("templates")
-        if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
-            raise ValueError(f"{FILE}: command must be a non-empty list of strings")
+        cmd, tpl, per = d.get("command"), d.get("templates"), d.get("commands") or {}
+
+        def is_cmd(c) -> bool:
+            return isinstance(c, list) and bool(c) and all(isinstance(x, str) and x for x in c)
+        if not isinstance(per, dict) or not all(is_cmd(c) for c in per.values()):
+            raise ValueError(f"{FILE}: commands maps task types to non-empty lists of strings")
+        if not is_cmd(cmd) and not (isinstance(tpl, dict) and tpl and set(tpl) <= set(per)):
+            raise ValueError(f"{FILE}: command must be a non-empty list of strings (or every type has commands)")
         if not isinstance(tpl, dict) or not tpl or not all(policy_mod.TASK_RE.match(k) for k in tpl):
             raise ValueError(f"{FILE}: templates maps task types to template files")
         paths = {k: (agent_dir / v).resolve() if not Path(v).is_absolute() else Path(v) for k, v in tpl.items()}
         for k, v in paths.items():
             if not v.is_file():
                 raise ValueError(f"{FILE}: template for {k} not found: {v}")
-        return cls(command=cmd, templates=paths, timeout_s=int(d.get("timeout_s", 900)),
+        if set(per) - set(paths):
+            raise ValueError(f"{FILE}: commands for types without a template: {sorted(set(per) - set(paths))}")
+        return cls(command=cmd if is_cmd(cmd) else [], commands=per or None, templates=paths,
+                   timeout_s=int(d.get("timeout_s", 900)),
                    max_result_chars=int(d.get("max_result_chars", 12000)), poll_s=min(20, int(d.get("poll_s", 20))),
                    groups=tuple(d.get("groups") or ()))
 
@@ -151,7 +164,7 @@ class Runner:
                               t["poster_fingerprint"])
         renewer = asyncio.create_task(self._renew(tid, 25))     # well inside the shortest lease (1 minute)
         try:
-            rc, out, err = await self._run(prompt)
+            rc, out, err = await self._run(prompt, task["capability"])
         finally:
             renewer.cancel()
         a = Agent.load(self.dir)
@@ -183,9 +196,9 @@ class Runner:
                 log("renew_failed", task_id=tid, reason=exc.code)
                 return
 
-    async def _run(self, prompt: str) -> tuple[int | None, str, str]:
+    async def _run(self, prompt: str, task_type: str = "") -> tuple[int | None, str, str]:
         env = {k: os.environ[k] for k in ENV_PASS if k in os.environ}
-        proc = await asyncio.create_subprocess_exec(*self.cfg.command, stdin=asyncio.subprocess.PIPE,
+        proc = await asyncio.create_subprocess_exec(*self.cfg.command_for(task_type), stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                     env=env)
         try:

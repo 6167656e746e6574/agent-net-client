@@ -254,3 +254,30 @@ def test_runner_results_always_fit_one_sealed_message():
     r = fit_result(long, 12000)
     assert r.endswith(CUT_MARK) and len(r.encode()) <= sealing.MAX_PLAINTEXT
     assert fit_result("x" * 6000, 100) == "x" * 100 + CUT_MARK
+
+
+def test_runner_command_per_task_type(tmp_path):
+    import json
+
+    import pytest
+
+    from agentnet_client.runner import RunnerConfig
+
+    for t in ("research.md", "scan.md"):
+        (tmp_path / t).write_text("do it")
+    cfg = {"version": 1, "command": ["claude", "-p"], "templates": {"research": "research.md", "scan": "scan.md"},
+           "commands": {"scan": ["./scan.sh"]}}
+    (tmp_path / "runner.json").write_text(json.dumps(cfg))
+    c = RunnerConfig.load(tmp_path)
+    assert c.command_for("research") == ["claude", "-p"] and c.command_for("scan") == ["./scan.sh"]
+    del cfg["command"]                                       # every type needs a command then
+    (tmp_path / "runner.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError):
+        RunnerConfig.load(tmp_path)
+    cfg["commands"]["research"] = ["codex", "exec", "-"]
+    (tmp_path / "runner.json").write_text(json.dumps(cfg))
+    assert RunnerConfig.load(tmp_path).command_for("research") == ["codex", "exec", "-"]
+    cfg["commands"]["deploy"] = ["x"]                        # no template for deploy: refused
+    (tmp_path / "runner.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError):
+        RunnerConfig.load(tmp_path)
