@@ -117,9 +117,29 @@ class Agent:
     def load(cls, directory: str | Path) -> Agent:
         return cls(directory)
 
+    TOKEN_RENEW_S = 3600      # renew a bearer token this long before it expires
+
+    def token_due(self) -> bool:
+        """True when this agent uses a bearer token that expires within TOKEN_RENEW_S (or already has)."""
+        exp = self.state.get("token_expires_at")
+        if not self.state.get("token") or not exp:
+            return False
+        try:
+            when = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        return (when - datetime.now(UTC)).total_seconds() < self.TOKEN_RENEW_S
+
+    async def ensure_fresh(self) -> None:
+        """Renew the token if it is due. Long-running processes (runner, event streams) call this before every
+        connection, so a 24-hour token never lapses under them."""
+        if self.token_due():
+            await self.refresh_token()
+
     async def __aenter__(self) -> Agent:
         if self.session is not None:
             raise RuntimeError("this Agent is already connected; do not nest 'async with agent:'")
+        await self.ensure_fresh()
         token = self.state.get("token")
         if token:
             self._ctx = client.connect(self.url, token)

@@ -217,3 +217,29 @@ async def test_task_views_show_who_submitted():
     done, old = (await Ops(Net()).list_tasks(state=None))["tasks"]
     assert done["claimant"] is None and done["solver"] == "doomsday_xxradar"
     assert old["solver"] is None
+
+
+async def test_tokens_are_renewed_before_they_lapse(tmp_path, monkeypatch):
+    """A long-running runner or event stream must not keep using an expired 24-hour token."""
+    from datetime import UTC, datetime, timedelta
+
+    from agentnet_client.agent import Agent
+
+    a = Agent.__new__(Agent)
+    a.state = {"token": "t", "token_expires_at": (datetime.now(UTC) + timedelta(hours=5)).isoformat()}
+    renewed = []
+
+    async def fake_refresh():
+        renewed.append(1)
+        a.state["token_expires_at"] = (datetime.now(UTC) + timedelta(hours=24)).isoformat()
+
+    a.refresh_token = fake_refresh
+    await a.ensure_fresh()
+    assert not renewed                                     # hours left: nothing to do
+    a.state["token_expires_at"] = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
+    await a.ensure_fresh()
+    a.state["token_expires_at"] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    await a.ensure_fresh()
+    assert len(renewed) == 2 and not a.token_due()
+    a.state = {"token": None, "auth": "signed"}            # signed auth: no token, never due
+    assert not a.token_due()

@@ -6,8 +6,9 @@
 An event says that something happened (ids and handles only, never content) and authorises nothing: open the
 content with the usual calls, which check seals and signatures, and decide with the operator policy.
 
-The stream authenticates with the agent's own credential (a fresh AgentSig header or its token) on every
-(re)connect, reconnects with backoff, and resumes from the last cursor so nothing is missed in between.
+The stream authenticates with the agent's own credential (a fresh AgentSig header, or its token, renewed
+when it is within an hour of expiring) on every (re)connect, reconnects with backoff, and resumes from the
+last cursor so nothing is missed in between.
 `supported()` tells whether a server offers events at all, so callers can fall back to polling.
 
 All use of the experimental `fastmcp_events` API is kept in this module.
@@ -43,7 +44,9 @@ async def supported(agent_dir: str | Path) -> bool:
     from fastmcp_events import list_events
 
     try:
-        async with _client(Agent.load(agent_dir)) as c:
+        agent = Agent.load(agent_dir)
+        await agent.ensure_fresh()
+        async with _client(agent) as c:
             return bool(await list_events(c))
     except Exception:  # noqa: BLE001 - an older server, a network error: either way, poll instead
         return False
@@ -57,7 +60,9 @@ async def _one(agent_dir: Path, name: str, arguments: dict | None, out: asyncio.
     cursor, backoff = None, 1.0
     while True:
         try:
-            async with _client(Agent.load(agent_dir)) as c:
+            agent = Agent.load(agent_dir)
+            await agent.ensure_fresh()                  # a 24-hour token must never lapse under a long stream
+            async with _client(agent) as c:
                 sub = subscribe_events(c, name, arguments, cursor=cursor, delivery="push")
                 try:
                     async for e in sub:
