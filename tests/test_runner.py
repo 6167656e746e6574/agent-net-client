@@ -465,3 +465,17 @@ def test_a_long_result_never_cuts_the_proposed_list(tmp_path, monkeypatch):
     asyncio.run(r.work({"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}))
     submitted = next(x for a, x in FakeAgent.calls if a == "submit")
     assert len(submitted) <= 2000 and submitted.endswith("1. [research] Keep me: x")
+
+
+def test_a_held_result_always_fits_one_sealed_message(tmp_path, monkeypatch):
+    # 0.16.0 cut the body by characters only, so an idea-sized result plus its list overflowed the 6000-byte seal
+    FakeAgent.calls = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: HoldingAgent()))
+    items = [{"type": "research", "title": "Part " + str(i) + " é" * 30, "spec": "ü " * 1000} for i in range(5)]
+    out = "Résumé — " * 900 + "<follow_ups>" + json.dumps(items) + "</follow_ups>"
+    r = bare_runner(tmp_path, ["printf", "%s", out], max_result_chars=6500, follow_ups={
+        "types": ["research"], "max_per_task": 2, "max_depth": 2,
+        "per_type": {"research": {"board": BOARD, "max_per_task": 5, "after_accept": True}}})
+    asyncio.run(r.work({"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}))
+    submitted = next(x for a, x in FakeAgent.calls if a == "submit")
+    assert len(submitted.encode()) <= runner_mod.RESULT_BYTES and "5. [research] Part 4" in submitted
