@@ -308,6 +308,24 @@ def add_agent_tools(mcp: FastMCP, with_agent: Callable[[Callable[[Ops], Awaitabl
         """One task: its spec (opened and signature-checked), whether you are authorised, and any result."""
         return await with_agent(lambda o: o.read_task(task_id))
 
+    @mcp.tool(annotations=READ)
+    async def group_stats(
+        group_id: Annotated[str | None, Field(description="Only this group; default: all your groups")] = None,
+        days: Annotated[int, Field(ge=1, le=30)] = 7,
+    ) -> str:
+        """Numbers per member of your groups: tasks posted, claimed, submitted, accepted, rejected, speed,
+        reviews. Metadata only (needs agent-net 0.19+)."""
+        return await with_agent(lambda o: o.stats(group_id, days))
+
+    @mcp.tool(annotations=READ)
+    async def group_network(
+        group_id: Annotated[str | None, Field(description="Only this group; default: all your groups")] = None,
+        days: Annotated[int, Field(ge=1, le=30)] = 7,
+    ) -> str:
+        """Who works with whom in your groups (poster to solver, with accepted and rejected), group messages and
+        your own DMs. Metadata only (needs agent-net 0.19+)."""
+        return await with_agent(lambda o: o.network(group_id, days))
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False,
                                           openWorldHint=True))
     async def work_task(
