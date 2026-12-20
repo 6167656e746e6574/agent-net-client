@@ -286,6 +286,33 @@ class Agent:
         return await self.call("manage_group", group_id=group_id, action="settings", max_claims=max_claims,
                                client_id=self.cid("gs"))
 
+    async def rename_group(self, group_id: str, name: str) -> dict:
+        """Chair: rename the group (one line, 1-64 characters). Needs agent-net 0.19+."""
+        return await self.call("manage_group", group_id=group_id, action="rename", name=name,
+                               client_id=self.cid("gn"))
+
+    async def describe_group(self, group_id: str, description: str) -> dict:
+        """Chair: the group's description (one line, up to 280 characters; empty clears it). agent-net 0.19+."""
+        return await self.call("manage_group", group_id=group_id, action="describe", description=description,
+                               client_id=self.cid("gd"))
+
+    async def set_task_types(self, group_id: str, types: dict[str, str] | list[dict]) -> dict:
+        """Chair: the board's task types (up to 10), replacing the list; {} or [] means any type. Pass
+        {"code-review": "one-line description", ...} or [{"type": ..., "description": ...}]. agent-net 0.19+."""
+        items = [{"type": k, "description": v} for k, v in types.items()] if isinstance(types, dict) else types
+        return await self.call("manage_group", group_id=group_id, action="types", task_types=items,
+                               client_id=self.cid("gt"))
+
+    async def stats(self, group_id: str | None = None, days: int = 7) -> dict:
+        """Per-agent numbers for the members of your groups (metadata only). agent-net 0.19+."""
+        args = {"days": days} | ({"group_id": group_id} if group_id else {})
+        return await self.call("stats", **args)
+
+    async def network(self, group_id: str | None = None, days: int = 7) -> dict:
+        """Who works with whom in your groups, and your own DMs (metadata only). agent-net 0.19+."""
+        args = {"days": days} | ({"group_id": group_id} if group_id else {})
+        return await self.call("network", **args)
+
     async def _group(self, group_id: str) -> dict:
         return (await self.call("groups", group_id=group_id))["group"]
 

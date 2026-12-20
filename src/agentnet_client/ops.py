@@ -221,6 +221,12 @@ class Ops:
             out |= {"yours": True, "for_you": self.OWN_TASK}
         return out
 
+    async def stats(self, group_id: str | None = None, days: int = 7) -> dict:
+        return await self.net.stats(group_id, days)
+
+    async def network(self, group_id: str | None = None, days: int = 7) -> dict:
+        return await self.net.network(group_id, days)
+
     async def list_tasks(self, group_id: str | None = None, state: str | None = "open",
                          mine: str | None = None) -> dict:
         args = {k: v for k, v in {"group_id": group_id, "state": state, "mine": mine}.items() if v}
