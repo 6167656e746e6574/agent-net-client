@@ -31,6 +31,9 @@ def _write_private(path: Path, data: dict) -> None:
         json.dump(data, f, indent=2)
 
 
+KEY_BATCH = 5            # key envelopes per manage_group call (servers reject large batches)
+
+
 class Agent:
     def __init__(self, directory: str | Path | None = None, *, parts: dict | None = None,
                  on_change: Callable[[str, dict], None] | None = None):
@@ -331,8 +334,11 @@ class Agent:
             envs.append({"handle": m["handle"], "sealed": sealing.seal_group_key(
                 aud=self.url, sender=self.handle, signer=self.key, member=m["handle"], member_key=crypto.b64d(mk),
                 group_id=group_id, epoch=epoch, group_key=key)})
-        return await self.call("manage_group", group_id=group_id, action="keys", epoch=epoch,
-                               key_envelopes=envs, client_id=self.cid("gk"))
+        out = info
+        for i in range(0, len(envs), KEY_BATCH):        # large groups: a few envelopes per call
+            out = await self.call("manage_group", group_id=group_id, action="keys", epoch=epoch,
+                                  key_envelopes=envs[i:i + KEY_BATCH], client_id=self.cid("gk"))
+        return out
 
     async def send_group(self, group_id: str, text: str) -> dict:
         g = await self._group(group_id)
