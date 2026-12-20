@@ -208,6 +208,8 @@ def test_follow_ups_are_parsed_and_stripped():
     assert rest == "## Findings\nok" and items == [{"type": "scan", "title": "Scan it", "spec": "repo: x"}]
     assert runner_mod.split_follow_ups("<follow_ups>not json</follow_ups>text") == ("text", [])
     assert runner_mod.split_follow_ups("plain") == ("plain", [])
+    long = '<follow_ups>[{"type": "scan", "title": "' + "word " * 40 + '", "spec": "x"}]</follow_ups>'
+    assert len(runner_mod.split_follow_ups(long)[1][0]["title"]) <= runner_mod.TITLE_MAX
 
 
 def test_depth_and_verdicts():

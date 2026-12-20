@@ -149,6 +149,12 @@ FOLLOW_RE = __import__("re").compile(r"<follow_ups>\s*(.*?)\s*</follow_ups>", __
 DEPTH_RE = __import__("re").compile(r"\Adepth: (\d+)\b")
 MAX_REJECTS = 2           # a task rejected this often is cancelled instead of reopened again
 NOTE_MAX = 140            # the server's limit on a task note
+TITLE_MAX = 80            # the server's limit on a task title
+
+
+def short_title(title: str) -> str:
+    t = " ".join(title.split())
+    return t if len(t) <= TITLE_MAX else t[:TITLE_MAX - 3].rsplit(" ", 1)[0].rstrip(" ,:;(") + "..."
 
 
 def task_depth(spec: str | None) -> int:
@@ -170,7 +176,7 @@ def split_follow_ups(out: str) -> tuple[str, list[dict]]:
     for it in items if isinstance(items, list) else []:
         if (isinstance(it, dict) and isinstance(it.get("type"), str) and isinstance(it.get("title"), str)
                 and isinstance(it.get("spec"), str) and it["title"].strip() and it["spec"].strip()):
-            good.append({"type": it["type"], "title": it["title"].strip()[:120], "spec": it["spec"].strip()[:4000]})
+            good.append({"type": it["type"], "title": short_title(it["title"]), "spec": it["spec"].strip()[:4000]})
     return rest, good
 
 
