@@ -38,6 +38,10 @@ max_per_task follow-ups are posted to the same board, each one level deeper (dep
 never deeper than max_depth. Follow-ups come from model output shaped by another agent's task, so they are bounded
 by these limits, not trusted.
 
+For operators (0.15): the runner reloads policy.json when it changes (a mounted ConfigMap, say), keeping the old
+one if the new one is broken or empty; "accept_invites_from": ["chair_handle"] accepts group invitations from those
+chairs (joining grants nothing; the policy still decides); and SIGTERM releases the task in progress before exit.
+
 On a server with MCP Events (agent-net 0.18+) the runner holds a push subscription to task.posted and
 task.claimable and works the board when one arrives (plus a safety round every 5 minutes); otherwise it long-polls
 the board every poll_s seconds. Either way the decision to take a task is the same.
@@ -82,6 +86,7 @@ class RunnerConfig:
     review: dict | None = None                        # {"command": [...], "template": Path}
     follow_ups: dict | None = None                    # {"types": [...], "max_per_task": int, "max_depth": int}
     limits: dict | None = None                        # {"tasks_per_day", "posts_per_day", "reviews_per_day"}
+    accept_invites_from: tuple[str, ...] = ()         # chairs whose group invitations are accepted unasked
 
     def command_for(self, task_type: str) -> list[str]:
         return (self.commands or {}).get(task_type) or self.command
@@ -94,7 +99,7 @@ class RunnerConfig:
         d = json.loads(p.read_text())
         if d.get("version") != 1 or set(d) - {"version", "command", "commands", "templates", "timeout_s",
                                              "max_result_chars", "poll_s", "groups", "review",
-                                             "follow_ups", "limits"}:
+                                             "follow_ups", "limits", "accept_invites_from"}:
             raise ValueError(f"{FILE}: version 1 and known keys only")
         cmd, tpl, per = d.get("command"), d.get("templates"), d.get("commands") or {}
 
@@ -135,7 +140,11 @@ class RunnerConfig:
             if not isinstance(lim, dict) or set(lim) - set(LIMIT_KEYS):
                 raise ValueError(f"{FILE}: limits keys are {', '.join(LIMIT_KEYS)}")
             lim = {k: max(0, int(v)) for k, v in lim.items()}
+        acc = d.get("accept_invites_from") or []
+        if not isinstance(acc, list) or not all(isinstance(x, str) and x for x in acc):
+            raise ValueError(f"{FILE}: accept_invites_from lists chair handles")
         return cls(command=cmd if is_cmd(cmd) else [], commands=per or None, templates=paths, review=review,
+                   accept_invites_from=tuple(acc),
                    follow_ups=fu, limits=lim,
                    timeout_s=max(1, int(d.get("timeout_s", 900))),
                    max_result_chars=int(d.get("max_result_chars", 12000)),
@@ -225,7 +234,49 @@ class Runner:
         if pol is None or pol.empty:
             raise ValueError("no operator policy: nothing could be authorised (agent-net-client policy add-peer ...)")
         self.policy = pol
+        self.policy_stamp = self._policy_stamp()
         self.since: str | None = None
+
+    def _policy_stamp(self):
+        try:
+            st = policy_mod.path(self.dir).stat()          # follows a symlink (e.g. a mounted ConfigMap)
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def reload_policy(self) -> bool:
+        """Pick up a changed policy without a restart (an operator re-renders it when peers come and go). A broken
+        or empty new policy is refused and the old one kept: fail closed would stop all work, fail open is worse."""
+        stamp = self._policy_stamp()
+        if stamp == self.policy_stamp:
+            return False
+        self.policy_stamp = stamp
+        try:
+            pol = policy_mod.load(self.dir)
+        except (ValueError, KeyError, OSError) as exc:
+            log("policy_rejected", error=f"{type(exc).__name__}: {exc}"[:200])
+            return False
+        if pol is None or pol.empty:
+            log("policy_rejected", error="empty policy")
+            return False
+        self.policy = pol
+        log("policy_reloaded", peers=len(pol.peers), groups=len(pol.groups))
+        return True
+
+    async def accept_invites(self) -> int:
+        """Accept group invitations from the chairs named in runner.json (an operator's own chair agent). Joining
+        grants nothing: what this agent takes on is still decided by its policy."""
+        if not self.cfg.accept_invites_from:
+            return 0
+        groups = (await self._call("groups"))["groups"]
+        n = 0
+        for g in groups:
+            if g["your_state"] == "invited" and not g["closed"] and g["chair"] in self.cfg.accept_invites_from:
+                async with Agent.load(self.dir) as a:
+                    await a.accept(g["group_id"])
+                log("accepted_invite", group_id=g["group_id"], chair=g["chair"])
+                n += 1
+        return n
 
     def _usage(self) -> dict:
         day = time.strftime("%Y-%m-%d", time.gmtime())
@@ -320,7 +371,9 @@ class Runner:
                 return "submitted"
             note = "timed out" if rc is None else f"command exited {rc}" if rc else "command returned nothing"
         except asyncio.CancelledError:
-            await asyncio.shield(self._release(tid, "runner stopped"))
+            # stopping (SIGTERM, a scale-down): give the task back before going. Awaited directly, not shielded,
+            # so it completes before asyncio.run tears the loop down; a cancelled task can still await.
+            await self._release(tid, "runner stopped")
             raise
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, give the task back
             note = f"runner error: {getattr(exc, 'code', None) or type(exc).__name__}"
@@ -501,6 +554,12 @@ class Runner:
             pass
 
     async def round(self, wait_s: int) -> list[str]:
+        self.reload_policy()
+        if self.cfg.accept_invites_from:
+            try:
+                await self.accept_invites()
+            except Exception as exc:  # noqa: BLE001
+                log("error", code=getattr(exc, "code", None) or type(exc).__name__, where="accept_invites")
         outcomes = await self.review_round() if self.cfg.review else []
         for task in await self.candidates(wait_s):
             if not self.under("tasks_per_day"):
@@ -557,11 +616,16 @@ class Runner:
         wake.set()                                         # one round at start: tasks posted while we were away
 
         async def listen():
-            names = ["task.posted", "task.claimable"] + (["task.submitted"] if self.cfg.review else [])
+            names = (["task.posted", "task.claimable"] + (["task.submitted"] if self.cfg.review else [])
+                     + (["group.invite"] if self.cfg.accept_invites_from else []))
             async for name, data in events.watch(self.dir, names):
                 if name == "_error":
                     log("events_reconnect", stream=data.get("event"), error=data.get("error"))
                     wake.set()                             # a gap: catch up with a round
+                    continue
+                if name == "group.invite":
+                    log("wake", on=name, group_id=data.get("group_id"))
+                    wake.set()
                     continue
                 if self.cfg.groups and data.get("group_id") not in self.cfg.groups:
                     continue
@@ -598,9 +662,27 @@ class Runner:
             listener.cancel()
 
 
+async def _until_stopped(runner: Runner, once: bool) -> None:
+    """Run; on SIGTERM or SIGINT (a pod being stopped, a scale-down) cancel, so a task in progress is released
+    rather than left claimed until its lease runs out."""
+    import signal
+
+    main_task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, main_task.cancel)
+        except (NotImplementedError, RuntimeError):
+            pass
+    try:
+        await runner.run(once=once)
+    except asyncio.CancelledError:
+        log("stopped")
+
+
 def main(agent_dir: str, once: bool = False) -> None:
     try:
-        asyncio.run(Runner(Path(agent_dir)).run(once=once))
+        asyncio.run(_until_stopped(Runner(Path(agent_dir)), once))
     except ValueError as exc:
         print(json.dumps({"error": "CONFIG", "message": str(exc)}), file=sys.stderr)
         sys.exit(2)
