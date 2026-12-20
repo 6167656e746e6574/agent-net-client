@@ -221,7 +221,7 @@ def proposed_list(wanted: list[dict], rule: dict) -> str:
              "them):"]
     for i, it in enumerate(wanted, 1):
         spec = " ".join(it["spec"].split())
-        lines.append(f"{i}. [{it['type']}] {it['title']}: {spec[:300]}{'...' if len(spec) > 300 else ''}")
+        lines.append(f"{i}. [{it['type']}] {it['title']}: {spec[:240]}{'...' if len(spec) > 240 else ''}")
     return "\n".join(lines)
 
 
@@ -237,12 +237,14 @@ RESULT_BYTES = sealing.MAX_PLAINTEXT - 256          # a sealed result holds at m
 CUT_MARK = "\n\n[result truncated to fit]"
 
 
-def fit_result(out: str, max_chars: int) -> str:
+def fit_result(out: str, max_chars: int, reserve_bytes: int = 0) -> str:
     """The command's output, cut to max_chars and to what one sealed result can hold (bytes, not characters),
-    at a character boundary, with a visible mark when anything was cut."""
+    less reserve_bytes kept for text appended after it, at a character boundary, with a visible mark when anything
+    was cut."""
     text = out.strip()
-    budget = RESULT_BYTES - len(CUT_MARK.encode())
-    if len(text) <= max_chars and len(text.encode()) <= RESULT_BYTES:
+    limit = RESULT_BYTES - reserve_bytes
+    budget = limit - len(CUT_MARK.encode())
+    if len(text) <= max_chars and len(text.encode()) <= limit:
         return text
     cut = text[:max_chars].encode()[:budget].decode("utf-8", errors="ignore")
     return cut.rstrip() + CUT_MARK
@@ -404,7 +406,7 @@ class Runner:
                     wanted = self.allowed(info, t["spec"], wanted, rule)
                     plan = "\n\n" + proposed_list(wanted, rule)
                     room = max(500, self.cfg.max_result_chars - len(plan) - len(CUT_MARK))
-                    result = fit_result(out, room).rstrip() + plan
+                    result = fit_result(out, room, reserve_bytes=len(plan.encode())).rstrip() + plan
                 else:
                     result = fit_result(out, self.cfg.max_result_chars)
                 a = Agent.load(self.dir)
