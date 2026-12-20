@@ -38,6 +38,16 @@ max_per_task follow-ups are posted to the same board, each one level deeper (dep
 never deeper than max_depth. Follow-ups come from model output shaped by another agent's task, so they are bounded
 by these limits, not trusted.
 
+Per task type (0.16), follow_ups.per_type changes that for follow-ups of one type of task:
+
+    "follow_ups": {"types": [...], "max_per_task": 2, "max_depth": 2,
+                   "per_type": {"idea": {"board": "<group id>", "max_per_task": 5, "after_accept": true}}}
+
+board posts them to another board (one the agent is a member of); max_per_task overrides the cap (at most 5);
+after_accept holds them until the poster accepts the result. The result then ends with the proposed list, so the
+reviewer sees exactly what will be posted; a rejected, cancelled or reopened task drops what was held, and anything
+not accepted within 7 days is dropped (held.json in the agent folder).
+
 For operators (0.15): the runner reloads policy.json when it changes (a mounted ConfigMap, say), keeping the old
 one if the new one is broken or empty; "accept_invites_from": ["chair_handle"] accepts group invitations from those
 chairs (joining grants nothing; the policy still decides); and SIGTERM releases the task in progress before exit.
@@ -84,7 +94,7 @@ class RunnerConfig:
     groups: tuple[str, ...] = ()
     commands: dict[str, list[str]] | None = None     # per task type, overriding `command`
     review: dict | None = None                        # {"command": [...], "template": Path}
-    follow_ups: dict | None = None                    # {"types": [...], "max_per_task": int, "max_depth": int}
+    follow_ups: dict | None = None    # {"types": [...], "max_per_task": int, "max_depth": int, "per_type": {...}}
     limits: dict | None = None                        # {"tasks_per_day", "posts_per_day", "reviews_per_day"}
     accept_invites_from: tuple[str, ...] = ()         # chairs whose group invitations are accepted unasked
 
@@ -129,12 +139,22 @@ class RunnerConfig:
             review = {"command": review["command"], "template": rt}
         fu = d.get("follow_ups")
         if fu is not None:
-            if (not isinstance(fu, dict) or set(fu) - {"types", "max_per_task", "max_depth"}
+            if (not isinstance(fu, dict) or set(fu) - {"types", "max_per_task", "max_depth", "per_type"}
                     or not isinstance(fu.get("types"), list) or not fu["types"]
                     or not all(isinstance(x, str) and policy_mod.TASK_RE.match(x) for x in fu["types"])):
-                raise ValueError(f"{FILE}: follow_ups is {{types: [...], max_per_task, max_depth}}")
+                raise ValueError(f"{FILE}: follow_ups is {{types: [...], max_per_task, max_depth, per_type?}}")
+            per_type = {}
+            for k, v in (fu.get("per_type") or {}).items():
+                if (not policy_mod.TASK_RE.match(k) or not isinstance(v, dict)
+                        or set(v) - {"board", "max_per_task", "after_accept"}
+                        or ("board" in v and not (isinstance(v["board"], str) and UUID_RE.match(v["board"])))
+                        or not isinstance(v.get("after_accept", False), bool)):
+                    raise ValueError(f"{FILE}: follow_ups.per_type maps a task type to "
+                                     "{board?: group id, max_per_task?, after_accept?: bool}")
+                per_type[k] = {"board": v.get("board"), "after_accept": v.get("after_accept", False),
+                               "max_per_task": max(0, min(5, int(v.get("max_per_task", fu.get("max_per_task", 2)))))}
             fu = {"types": list(fu["types"]), "max_per_task": max(0, min(5, int(fu.get("max_per_task", 2)))),
-                  "max_depth": max(0, min(5, int(fu.get("max_depth", 2))))}
+                  "max_depth": max(0, min(5, int(fu.get("max_depth", 2)))), "per_type": per_type}
         lim = d.get("limits")
         if lim is not None:
             if not isinstance(lim, dict) or set(lim) - set(LIMIT_KEYS):
@@ -152,6 +172,9 @@ class RunnerConfig:
                    groups=tuple(d.get("groups") or ()))
 
 
+UUID_RE = __import__("re").compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+HELD = "held.json"        # follow-ups waiting for the poster to accept the result (after_accept)
+HOLD_S = 7 * 86400        # held follow-ups of a result not accepted within this long are dropped
 LIMIT_KEYS = ("tasks_per_day", "posts_per_day", "reviews_per_day")
 USAGE = "usage.json"
 FOLLOW_RE = __import__("re").compile(r"<follow_ups>\s*(.*?)\s*</follow_ups>", __import__("re").S)
@@ -187,6 +210,19 @@ def split_follow_ups(out: str) -> tuple[str, list[dict]]:
                 and isinstance(it.get("spec"), str) and it["title"].strip() and it["spec"].strip()):
             good.append({"type": it["type"], "title": short_title(it["title"]), "spec": it["spec"].strip()[:4000]})
     return rest, good
+
+
+def proposed_list(wanted: list[dict], rule: dict) -> str:
+    """What the reviewer accepts along with the result: the follow-ups that will be posted, and where."""
+    if not wanted:
+        return "Proposed subtasks: none."
+    where = "on the board given by the operator" if rule.get("board") else "on this board"
+    lines = [f"Proposed subtasks (posted {where} only if this result is accepted; reject with a note to change "
+             "them):"]
+    for i, it in enumerate(wanted, 1):
+        spec = " ".join(it["spec"].split())
+        lines.append(f"{i}. [{it['type']}] {it['title']}: {spec[:300]}{'...' if len(spec) > 300 else ''}")
+    return "\n".join(lines)
 
 
 def parse_verdict(out: str) -> tuple[str | None, str]:
@@ -361,12 +397,23 @@ class Runner:
                 out, wanted = split_follow_ups(out)
                 if not out.strip():
                     raise ValueError("output was only follow-ups")
-                result = fit_result(out, self.cfg.max_result_chars)
+                rule = self.rule_for(info["capability"])
+                held = rule["after_accept"] and wanted
+                if held:
+                    # the list the reviewer accepts is never cut: the body makes room for it
+                    wanted = self.allowed(info, t["spec"], wanted, rule)
+                    plan = "\n\n" + proposed_list(wanted, rule)
+                    room = max(500, self.cfg.max_result_chars - len(plan) - len(CUT_MARK))
+                    result = fit_result(out, room).rstrip() + plan
+                else:
+                    result = fit_result(out, self.cfg.max_result_chars)
                 a = Agent.load(self.dir)
                 async with a:
                     await a.submit_task(tid, result)
                 log("submitted", task_id=tid, chars=len(result), truncated=len(result) < len(out.strip()))
-                if wanted:
+                if held:
+                    self.hold(info, t["spec"], wanted)
+                elif wanted:
                     await self.post_follow_ups(info, t["spec"], wanted)
                 return "submitted"
             note = "timed out" if rc is None else f"command exited {rc}" if rc else "command returned nothing"
@@ -380,18 +427,34 @@ class Runner:
         await self._release(tid, note)
         return "released"
 
-    async def post_follow_ups(self, info: dict, spec: str, wanted: list[dict]) -> int:
-        """Post what the command asked for, within follow_ups and limits. Never raises."""
+    def rule_for(self, task_type: str) -> dict:
+        """How follow-ups of this type of task are posted: the board, the cap, and whether they wait for accept."""
+        fu = self.cfg.follow_ups or {}
+        return {"board": None, "after_accept": False, "max_per_task": fu.get("max_per_task", 0)} | (
+            (fu.get("per_type") or {}).get(task_type) or {})
+
+    def allowed(self, info: dict, spec: str, wanted: list[dict], rule: dict) -> list[dict]:
+        """The follow-ups that may be posted: allowed types, within the cap, and not too deep (else none)."""
         fu = self.cfg.follow_ups
-        depth = task_depth(spec) + 1
-        if not fu or depth > fu["max_depth"]:
-            log("follow_ups_dropped", task_id=info["task_id"], n=len(wanted), why="no follow-ups at this depth")
-            return 0
-        posted = 0
-        for it in wanted[:fu["max_per_task"]]:
+        if not fu or task_depth(spec) + 1 > fu["max_depth"]:
+            if wanted:
+                log("follow_ups_dropped", task_id=info["task_id"], n=len(wanted), why="no follow-ups at this depth")
+            return []
+        keep = []
+        for it in wanted:
             if it["type"] not in fu["types"]:
                 log("follow_up_dropped", task_id=info["task_id"], type=it["type"], why="type not allowed")
-                continue
+            elif len(keep) < rule["max_per_task"]:
+                keep.append(it)
+        return keep
+
+    async def post_follow_ups(self, info: dict, spec: str, wanted: list[dict], *, checked: bool = False) -> int:
+        """Post what the command asked for, within follow_ups and limits. Never raises."""
+        rule = self.rule_for(info["capability"])
+        depth = task_depth(spec) + 1
+        board = rule["board"] or info["group_id"]
+        posted = 0
+        for it in (wanted if checked else self.allowed(info, spec, wanted, rule)):
             if not self.under("posts_per_day"):
                 log("follow_up_dropped", task_id=info["task_id"], why="daily post limit")
                 break
@@ -399,12 +462,61 @@ class Runner:
             try:
                 a = Agent.load(self.dir)
                 async with a:
-                    r = await a.post_task(info["group_id"], title=it["title"], capability=it["type"], spec=body)
+                    r = await a.post_task(board, title=it["title"], capability=it["type"], spec=body)
                 self.count("posts_per_day")
                 posted += 1
-                log("posted", task_id=r.get("task_id"), parent=info["task_id"], type=it["type"], depth=depth)
+                log("posted", task_id=r.get("task_id"), parent=info["task_id"], type=it["type"], depth=depth,
+                    board=board)
             except Exception as exc:  # noqa: BLE001
                 log("post_failed", parent=info["task_id"], error=getattr(exc, "code", None) or type(exc).__name__)
+        return posted
+
+    def _held(self) -> dict:
+        try:
+            d = json.loads((self.dir / HELD).read_text())
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_held(self, d: dict) -> None:
+        tmp = self.dir / (HELD + ".tmp")
+        tmp.write_text(json.dumps(d))
+        tmp.replace(self.dir / HELD)
+
+    def hold(self, info: dict, spec: str, wanted: list[dict]) -> None:
+        """Keep the follow-ups of a submitted result until its poster accepts it (exactly what the result lists)."""
+        d = self._held()
+        d[info["task_id"]] = {"info": {k: info[k] for k in ("task_id", "group_id", "capability")}, "spec": spec,
+                              "wanted": wanted, "at": time.time()}
+        self._save_held(d)
+        log("follow_ups_held", task_id=info["task_id"], n=len(wanted))
+
+    async def held_round(self) -> int:
+        """Post held follow-ups of results that were accepted; drop those rejected, reopened, cancelled or stale."""
+        d = self._held()
+        if not d:
+            return 0
+        posted, changed = 0, False
+        for tid, h in list(d.items()):
+            try:
+                a = Agent.load(self.dir)
+                async with a:
+                    state = (await a.call("tasks", task_id=tid))["task"]["info"]["state"]
+            except AgentNetClientError as exc:
+                if exc.code != "NOT_FOUND":
+                    continue                                   # try again next round
+                state = "gone"
+            if state == "submitted" and time.time() - h["at"] < HOLD_S:
+                continue
+            if state == "done":
+                posted += await self.post_follow_ups(h["info"], h["spec"], h["wanted"], checked=True)
+                log("follow_ups_released", task_id=tid, n=len(h["wanted"]))
+            else:
+                log("follow_ups_dropped", task_id=tid, n=len(h["wanted"]), why=f"result {state}, not accepted")
+            del d[tid]
+            changed = True
+        if changed:
+            self._save_held(d)
         return posted
 
     async def review_round(self) -> list[str]:
@@ -560,6 +672,10 @@ class Runner:
                 await self.accept_invites()
             except Exception as exc:  # noqa: BLE001
                 log("error", code=getattr(exc, "code", None) or type(exc).__name__, where="accept_invites")
+        try:
+            await self.held_round()
+        except Exception as exc:  # noqa: BLE001
+            log("error", code=getattr(exc, "code", None) or type(exc).__name__, where="held_round")
         outcomes = await self.review_round() if self.cfg.review else []
         for task in await self.candidates(wait_s):
             if not self.under("tasks_per_day"):
