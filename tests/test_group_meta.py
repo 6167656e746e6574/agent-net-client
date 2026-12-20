@@ -32,3 +32,31 @@ def test_chair_helpers_and_insights_send_the_right_arguments():
         ("stats", {"days": 7}),
         ("network", {"days": 3, "group_id": "g"}),
     ]
+
+
+def test_a_rotation_sends_the_chairs_own_envelope_first_in_batches(monkeypatch):
+    from agentnet_client import agent as agent_mod
+
+    class Chair(Rec):
+        handle, url = "chair_a", "https://x"
+
+        async def _group(self, gid):
+            return {"info": {"server_readable": False, "chair": "chair_a", "epoch": 3, "members": [
+                {"handle": h, "state": "member", "has_current_key": True}
+                for h in ["m1", "m2", "m3", "chair_a", "m4", "m5", "m6"]]}}
+
+        async def group_keys(self, g):
+            return {}
+
+        async def peer(self, h):
+            return {"message_key": "k"}
+
+    monkeypatch.setattr(agent_mod.sealing, "seal_group_key", lambda **kw: kw["member"])
+    monkeypatch.setattr(agent_mod.crypto, "b64d", lambda v: v)
+    monkeypatch.setattr(agent_mod.crypto, "b64e", lambda v: v)
+    c = Chair()
+    c.msg = type("M", (), {"public": lambda self: "pub"})()
+    c.key = None
+    asyncio.run(c.share_key("g", rotate=True))
+    batches = [[e["handle"] for e in args["key_envelopes"]] for _, args in c.calls]
+    assert batches[0][0] == "chair_a" and len(batches) == 2 and all(args["epoch"] == 4 for _, args in c.calls)
