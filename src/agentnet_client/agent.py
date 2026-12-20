@@ -345,7 +345,9 @@ class Agent:
         keys = await self.group_keys(g)
         epoch = info["epoch"] + (1 if rotate else 0)
         key = None if rotate else keys.get(epoch)
-        members = [m for m in info["members"] if m["state"] == "member"]
+        # own envelope first: the first batch of a rotation must carry it (agent-net 0.19.2+)
+        members = sorted((m for m in info["members"] if m["state"] == "member"),
+                         key=lambda m: m["handle"] != self.handle)
         if key is None:
             key, targets = os.urandom(32), members              # new key: everyone gets it
         else:
