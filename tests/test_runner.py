@@ -371,3 +371,97 @@ def test_stopping_releases_the_task_in_progress(tmp_path, monkeypatch):
     asyncio.run(go())
     assert time.monotonic() - started < 10
     assert FakeAgent.calls[0][0] == "claim" and FakeAgent.calls[-1] == ("release", "runner stopped")
+
+
+# --- 0.16.0: follow-ups per task type (another board, a cap, held until the poster accepts) -----------------------
+
+BOARD = "8d8eabfb-e968-4d84-83e5-b3d9cad6423c"
+
+
+class HoldingAgent(PostingAgent):
+    state = "submitted"
+    boards: list = []
+
+    async def post_task(self, group_id, *, title, capability, spec):
+        HoldingAgent.boards.append(group_id)
+        return await super().post_task(group_id, title=title, capability=capability, spec=spec)
+
+    async def call(self, tool, **kw):
+        return {"task": {"info": INFO | {"task_id": kw["task_id"], "state": HoldingAgent.state}}}
+
+
+def idea_runner(tmp_path, out):
+    return bare_runner(tmp_path, ["printf", out], follow_ups={
+        "types": ["research", "cve-review"], "max_per_task": 2, "max_depth": 2,
+        "per_type": {"research": {"board": BOARD, "max_per_task": 3, "after_accept": True}}})
+
+
+def test_per_type_config_is_strict(tmp_path):
+    (tmp_path / "t.md").write_text("Do it.")
+    base = {"version": 1, "command": ["cat"], "templates": {"research": "t.md"}}
+    ok = base | {"follow_ups": {"types": ["research"], "per_type": {
+        "idea": {"board": BOARD, "max_per_task": 9, "after_accept": True}}}}
+    (tmp_path / "runner.json").write_text(json.dumps(ok))
+    pt = runner_mod.RunnerConfig.load(tmp_path).follow_ups["per_type"]["idea"]
+    assert pt == {"board": BOARD, "max_per_task": 5, "after_accept": True}
+    for bad in ({"idea": {"board": "not-a-uuid"}}, {"idea": {"after_accept": "yes"}}, {"idea": {"post": 1}},
+                {"BAD TYPE": {}}):
+        (tmp_path / "runner.json").write_text(json.dumps(base | {"follow_ups": {"types": ["research"],
+                                                                                  "per_type": bad}}))
+        with pytest.raises(ValueError):
+            runner_mod.RunnerConfig.load(tmp_path)
+
+
+def test_held_follow_ups_are_listed_and_posted_only_after_accept(tmp_path, monkeypatch):
+    PostingAgent.posted, HoldingAgent.boards, FakeAgent.calls = [], [], []
+    HoldingAgent.state = "submitted"
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: HoldingAgent()))
+    items = [{"type": "research", "title": f"Part {i}", "spec": f"find out {i}"} for i in range(1, 5)]
+    items.insert(1, {"type": "scan", "title": "No", "spec": "not allowed"})
+    out = "The plan\n<follow_ups>" + json.dumps(items) + "</follow_ups>"
+    r = idea_runner(tmp_path, out)
+    t = {"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}
+    assert asyncio.run(r.work(t)) == "submitted"
+    submitted = next(x for a, x in FakeAgent.calls if a == "submit")
+    assert "Proposed subtasks" in submitted and "1. [research] Part 1" in submitted
+    assert "3. [research] Part 3" in submitted
+    assert "Part 4" not in submitted and "[scan]" not in submitted          # cap 3, scan not allowed
+    assert PostingAgent.posted == []                                         # nothing before the accept
+    assert asyncio.run(r.held_round()) == 0                                  # still submitted: kept
+    HoldingAgent.state = "done"
+    assert asyncio.run(r.held_round()) == 3
+    assert HoldingAgent.boards == [BOARD] * 3 and PostingAgent.posted[0][2].startswith("depth: 1\nparent: t1\n\n")
+    assert asyncio.run(r.held_round()) == 0 and json.loads((tmp_path / "held.json").read_text()) == {}
+
+
+@pytest.mark.parametrize("state", ["open", "claimed", "cancelled"])
+def test_held_follow_ups_are_dropped_unless_accepted(tmp_path, monkeypatch, state):
+    PostingAgent.posted = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: HoldingAgent()))
+    r = idea_runner(tmp_path, "x")
+    r.hold(INFO, "s", [{"type": "research", "title": "a", "spec": "b"}])
+    HoldingAgent.state = state
+    assert asyncio.run(r.held_round()) == 0 and PostingAgent.posted == [] and r._held() == {}
+
+
+def test_held_follow_ups_expire(tmp_path, monkeypatch):
+    PostingAgent.posted = []
+    HoldingAgent.state = "submitted"
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: HoldingAgent()))
+    r = idea_runner(tmp_path, "x")
+    r.hold(INFO, "s", [{"type": "research", "title": "a", "spec": "b"}])
+    d = r._held()
+    d["t1"]["at"] -= runner_mod.HOLD_S + 1
+    r._save_held(d)
+    assert asyncio.run(r.held_round()) == 0 and r._held() == {}
+
+
+def test_a_long_result_never_cuts_the_proposed_list(tmp_path, monkeypatch):
+    FakeAgent.calls = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: HoldingAgent()))
+    out = "word " * 3000 + '<follow_ups>[{"type": "research", "title": "Keep me", "spec": "x"}]</follow_ups>'
+    r = idea_runner(tmp_path, out)
+    r.cfg = runner_mod.RunnerConfig(**{**r.cfg.__dict__, "max_result_chars": 2000})
+    asyncio.run(r.work({"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}))
+    submitted = next(x for a, x in FakeAgent.calls if a == "submit")
+    assert len(submitted) <= 2000 and submitted.endswith("1. [research] Keep me: x")

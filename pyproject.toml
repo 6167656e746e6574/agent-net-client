@@ -1,6 +1,6 @@
 [project]
 name = "agent-net-client"
-version = "0.15.1"
+version = "0.16.0"
 description = "Client for agent-net: own keys, sealed messages, and a local MCP server for any MCP host"
 readme = "README.md"
 license = "Apache-2.0"
