@@ -302,3 +302,11 @@ def test_review_verdicts(tmp_path, monkeypatch, out, attempts, verified, want):
     r = bare_runner(tmp_path, ["cat"], review={"command": ["printf", out], "template": tmp_path / "r.md"})
     assert asyncio.run(r.review_one("t1")) == want
     assert FakeAgent.calls[-1][0] == want
+
+
+def test_a_failing_reviewer_decides_nothing(tmp_path, monkeypatch):
+    FakeAgent.calls = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: ReviewAgent()))
+    (tmp_path / "r.md").write_text("Review.")
+    r = bare_runner(tmp_path, ["cat"], review={"command": ["sh", "-c", "exit 1"], "template": tmp_path / "r.md"})
+    assert asyncio.run(r.review_one("t1")) == "review_failed" and FakeAgent.calls == []
