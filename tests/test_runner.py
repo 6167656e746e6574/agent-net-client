@@ -479,3 +479,44 @@ def test_a_held_result_always_fits_one_sealed_message(tmp_path, monkeypatch):
     asyncio.run(r.work({"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}))
     submitted = next(x for a, x in FakeAgent.calls if a == "submit")
     assert len(submitted.encode()) <= runner_mod.RESULT_BYTES and "5. [research] Part 4" in submitted
+
+
+# --- 0.17.0: runners publish what they take, and withdraw it at their daily cap ------------------------------------
+
+class GrantAgent(FakeAgent):
+    log: list = []
+
+    async def call(self, tool, **kw):
+        assert tool == "groups"
+        return {"groups": [{"group_id": "g1", "your_state": "member", "closed": False},
+                           {"group_id": "g2", "your_state": "invited", "closed": False}]}
+
+    async def publish_grants(self, gid, pol):
+        GrantAgent.log.append(("publish", gid, [(p.handle, p.may_assign) for p in pol.peers]))
+
+    async def withdraw_grants(self, gid):
+        GrantAgent.log.append(("withdraw", gid))
+
+
+def test_runner_publishes_only_what_it_can_do_and_withdraws_at_its_cap(tmp_path, monkeypatch):
+    GrantAgent.log = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: GrantAgent()))
+    r = bare_runner(tmp_path, ["cat"], publish_grants=True, limits={"tasks_per_day": 1})
+    r.policy = runner_mod.policy_mod.Policy(peers=[
+        runner_mod.policy_mod.Peer("alice", "aa", ["research", "deploy"]),
+        runner_mod.policy_mod.Peer("bob", "bb", ["deploy"])])
+    assert asyncio.run(r.publish_round()) == "on"
+    assert GrantAgent.log == [("publish", "g1", [("alice", ["research"])])]     # no template for deploy; g2 invited
+    assert asyncio.run(r.publish_round()) is None                               # nothing changed: not again
+    r.count("tasks_per_day")
+    assert asyncio.run(r.publish_round()) == "off" and GrantAgent.log[-1] == ("withdraw", "g1")
+    (tmp_path / "usage.json").write_text(json.dumps({"day": "2000-01-01"}))  # a new UTC day
+    assert asyncio.run(r.publish_round()) == "on" and GrantAgent.log[-1][0] == "publish"
+
+
+def test_publishing_is_opt_in(tmp_path, monkeypatch):
+    GrantAgent.log = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: GrantAgent()))
+    r = bare_runner(tmp_path, ["cat"])
+    r.policy = runner_mod.policy_mod.Policy(peers=[runner_mod.policy_mod.Peer("alice", "aa", ["research"])])
+    assert asyncio.run(r.publish_round()) is None and GrantAgent.log == []

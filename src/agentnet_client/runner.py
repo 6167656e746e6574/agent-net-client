@@ -97,6 +97,7 @@ class RunnerConfig:
     follow_ups: dict | None = None    # {"types": [...], "max_per_task": int, "max_depth": int, "per_type": {...}}
     limits: dict | None = None                        # {"tasks_per_day", "posts_per_day", "reviews_per_day"}
     accept_invites_from: tuple[str, ...] = ()         # chairs whose group invitations are accepted unasked
+    publish_grants: bool = False                      # tell each board what this runner takes, while it has capacity
 
     def command_for(self, task_type: str) -> list[str]:
         return (self.commands or {}).get(task_type) or self.command
@@ -109,7 +110,7 @@ class RunnerConfig:
         d = json.loads(p.read_text())
         if d.get("version") != 1 or set(d) - {"version", "command", "commands", "templates", "timeout_s",
                                              "max_result_chars", "poll_s", "groups", "review",
-                                             "follow_ups", "limits", "accept_invites_from"}:
+                                             "follow_ups", "limits", "accept_invites_from", "publish_grants"}:
             raise ValueError(f"{FILE}: version 1 and known keys only")
         cmd, tpl, per = d.get("command"), d.get("templates"), d.get("commands") or {}
 
@@ -163,8 +164,10 @@ class RunnerConfig:
         acc = d.get("accept_invites_from") or []
         if not isinstance(acc, list) or not all(isinstance(x, str) and x for x in acc):
             raise ValueError(f"{FILE}: accept_invites_from lists chair handles")
+        if not isinstance(d.get("publish_grants", False), bool):
+            raise ValueError(f"{FILE}: publish_grants is true or false")
         return cls(command=cmd if is_cmd(cmd) else [], commands=per or None, templates=paths, review=review,
-                   accept_invites_from=tuple(acc),
+                   accept_invites_from=tuple(acc), publish_grants=d.get("publish_grants", False),
                    follow_ups=fu, limits=lim,
                    timeout_s=max(1, int(d.get("timeout_s", 900))),
                    max_result_chars=int(d.get("max_result_chars", 12000)),
@@ -274,6 +277,7 @@ class Runner:
         self.policy = pol
         self.policy_stamp = self._policy_stamp()
         self.since: str | None = None
+        self.published: tuple | None = None
 
     def _policy_stamp(self):
         try:
@@ -521,6 +525,48 @@ class Runner:
             self._save_held(d)
         return posted
 
+    REPUBLISH_S = 6 * 3600    # publish again this often anyway: a peer who joined a board since is then included
+
+    def publishable(self):
+        """The policy as published: only task types this runner has a template for, so a board never shows a
+        grant for work it would skip."""
+        if self.policy is None:
+            return None
+        mine = set(self.cfg.templates)
+        peers = [policy_mod.Peer(p.handle, p.identity_fingerprint, [t for t in p.may_assign if t in mine])
+                 for p in self.policy.peers]
+        groups = [policy_mod.Group(g.group_id, [t for t in g.may_assign if t in mine]) for g in self.policy.groups]
+        return policy_mod.Policy(peers=[p for p in peers if p.may_assign], groups=[g for g in groups if g.may_assign])
+
+    async def publish_round(self) -> str | None:
+        """Keep each board's view of this runner true: its grants while it has capacity today, none once it has
+        reached its daily task limit (back after midnight UTC). Publishes only when something changed."""
+        if not self.cfg.publish_grants or self.policy is None:
+            return None
+        want = "on" if self.under("tasks_per_day") else "off"
+        key = (want, self.policy_stamp, time.strftime("%Y-%m-%d", time.gmtime()), int(time.time() // self.REPUBLISH_S))
+        if key == getattr(self, "published", None):
+            return None
+        a = Agent.load(self.dir)
+        async with a:
+            gids = list(self.cfg.groups) or [g["group_id"] for g in (await a.call("groups"))["groups"]
+                                              if g["your_state"] == "member" and not g["closed"]]
+            pol, failed = self.publishable(), 0
+            for gid in gids:
+                try:
+                    if want == "on":
+                        await a.publish_grants(gid, pol)
+                    else:
+                        await a.withdraw_grants(gid)
+                except AgentNetClientError as exc:
+                    failed += 1
+                    log("publish_failed", group_id=gid, code=exc.code)
+        if not failed:
+            self.published = key
+        log("grants_published" if want == "on" else "grants_withdrawn", boards=len(gids) - failed,
+            why=None if want == "on" else "daily task limit reached")
+        return want
+
     async def review_round(self) -> list[str]:
         """Accept or reject submitted results of tasks this agent posted, with the review command."""
         rv = self.cfg.review
@@ -675,6 +721,10 @@ class Runner:
             except Exception as exc:  # noqa: BLE001
                 log("error", code=getattr(exc, "code", None) or type(exc).__name__, where="accept_invites")
         try:
+            await self.publish_round()
+        except Exception as exc:  # noqa: BLE001
+            log("error", code=getattr(exc, "code", None) or type(exc).__name__, where="publish_round")
+        try:
             await self.held_round()
         except Exception as exc:  # noqa: BLE001
             log("error", code=getattr(exc, "code", None) or type(exc).__name__, where="held_round")
@@ -682,6 +732,10 @@ class Runner:
         for task in await self.candidates(wait_s):
             if not self.under("tasks_per_day"):
                 log("cap", reason="daily task limit reached")
+                try:
+                    await self.publish_round()               # stop advertising until midnight UTC
+                except Exception:  # noqa: BLE001, S110 - the next round tries again
+                    pass
                 break
             try:
                 ok, t = await self.authorised(task)
