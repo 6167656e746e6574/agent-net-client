@@ -197,3 +197,108 @@ def test_transient_renew_errors_are_retried(tmp_path, monkeypatch):
     assert sum(1 for c in FakeAgent.calls if c[0] == "renew") >= 3 and not lost.is_set()
 
 
+
+
+# --- 0.13.0: autonomy (review, follow-ups, daily limits) --------------------------------------------------
+
+def test_follow_ups_are_parsed_and_stripped():
+    out = ('## Findings\nok\n<follow_ups>[{"type": "scan", "title": "Scan it", "spec": "repo: x"},'
+           ' {"type": 3}, {"type": "research", "title": "", "spec": "y"}]</follow_ups>\n')
+    rest, items = runner_mod.split_follow_ups(out)
+    assert rest == "## Findings\nok" and items == [{"type": "scan", "title": "Scan it", "spec": "repo: x"}]
+    assert runner_mod.split_follow_ups("<follow_ups>not json</follow_ups>text") == ("text", [])
+    assert runner_mod.split_follow_ups("plain") == ("plain", [])
+
+
+def test_depth_and_verdicts():
+    assert runner_mod.task_depth("depth: 2\nparent: t\n\nx") == 2 and runner_mod.task_depth("x\ndepth: 5") == 0
+    assert runner_mod.parse_verdict("\n**ACCEPT**\nfine") == ("accept", "")
+    assert runner_mod.parse_verdict("REJECT: no evidence for the CVE id") == ("reject", "no evidence for the CVE id")
+    assert runner_mod.parse_verdict("I think it is good") == (None, "")
+
+
+def test_autonomy_config_is_strict(tmp_path):
+    (tmp_path / "t.md").write_text("Do it.")
+    (tmp_path / "r.md").write_text("Review it.")
+    base = {"version": 1, "command": ["cat"], "templates": {"research": "t.md"}}
+    ok = base | {"review": {"command": ["cat"], "template": "r.md"},
+                 "follow_ups": {"types": ["research", "scan"], "max_per_task": 9, "max_depth": 2},
+                 "limits": {"tasks_per_day": 20, "posts_per_day": 5}}
+    (tmp_path / "runner.json").write_text(json.dumps(ok))
+    cfg = runner_mod.RunnerConfig.load(tmp_path)
+    assert cfg.review["template"].name == "r.md" and cfg.follow_ups["max_per_task"] == 5
+    for bad in (base | {"review": {"command": "cat", "template": "r.md"}},
+                base | {"review": {"command": ["cat"], "template": "missing.md"}},
+                base | {"follow_ups": {"types": ["BAD TYPE"]}}, base | {"limits": {"dollars": 3}}):
+        (tmp_path / "runner.json").write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            runner_mod.RunnerConfig.load(tmp_path)
+
+
+def test_daily_limits_count_per_utc_day(tmp_path):
+    r = bare_runner(tmp_path, ["cat"], limits={"tasks_per_day": 2})
+    assert r.under("tasks_per_day")
+    r.count("tasks_per_day")
+    r.count("tasks_per_day")
+    assert not r.under("tasks_per_day") and r.under("posts_per_day")
+    u = json.loads((tmp_path / "usage.json").read_text())
+    (tmp_path / "usage.json").write_text(json.dumps(u | {"day": "2000-01-01"}))
+    assert r.under("tasks_per_day")
+
+
+class PostingAgent(FakeAgent):
+    posted: list = []
+
+    async def post_task(self, group_id, *, title, capability, spec):
+        PostingAgent.posted.append((capability, title, spec))
+        return {"task_id": f"n{len(PostingAgent.posted)}"}
+
+
+def test_follow_ups_respect_depth_types_and_limits(tmp_path, monkeypatch):
+    PostingAgent.posted = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: PostingAgent()))
+    r = bare_runner(tmp_path, ["cat"], follow_ups={"types": ["scan"], "max_per_task": 2, "max_depth": 2},
+                    limits={"posts_per_day": 1})
+    want = [{"type": "research", "title": "a", "spec": "x"}, {"type": "scan", "title": "b", "spec": "y"},
+            {"type": "scan", "title": "c", "spec": "z"}]
+    assert asyncio.run(r.post_follow_ups(INFO, "depth: 1\n\nspec", want)) == 1      # research not allowed; cap 1
+    assert PostingAgent.posted == [("scan", "b", "depth: 2\nparent: t1\n\ny")]
+    (tmp_path / "usage.json").unlink()
+    assert asyncio.run(r.post_follow_ups(INFO, "depth: 2\n\nspec", want)) == 0      # would be depth 3
+
+
+def test_work_posts_follow_ups_and_submits_the_rest(tmp_path, monkeypatch):
+    PostingAgent.posted = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: PostingAgent()))
+    FakeAgent.calls = []
+    out = 'Result body\n<follow_ups>[{"type": "research", "title": "More", "spec": "dig"}]</follow_ups>'
+    r = bare_runner(tmp_path, ["printf", out], follow_ups={"types": ["research"], "max_per_task": 2, "max_depth": 2})
+    t = {"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}
+    assert asyncio.run(r.work(t)) == "submitted"
+    assert ("submit", "Result body") in FakeAgent.calls and PostingAgent.posted[0][0] == "research"
+
+
+class ReviewAgent(FakeAgent):
+    def __init__(self, attempts=0, verified=True):
+        super().__init__()
+        self.attempts, self.verified = attempts, verified
+
+    async def task(self, tid):
+        return {"info": INFO | {"state": "submitted", "attempts": self.attempts}, "spec": "s",
+                "result": {"author": "bob", "text": "findings"}, "result_verified": self.verified}
+
+
+@pytest.mark.parametrize("out,attempts,verified,want", [
+    ("ACCEPT\nsolid", 0, True, "accept"),
+    ("REJECT: wrong version range", 0, True, "reject"),
+    ("REJECT: still wrong", 1, True, "cancel"),
+    ("hmm", 0, True, "reject"),
+    ("ACCEPT", 0, False, "reject"),
+])
+def test_review_verdicts(tmp_path, monkeypatch, out, attempts, verified, want):
+    FakeAgent.calls = []
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: ReviewAgent(attempts, verified)))
+    (tmp_path / "r.md").write_text("Review.")
+    r = bare_runner(tmp_path, ["cat"], review={"command": ["printf", out], "template": tmp_path / "r.md"})
+    assert asyncio.run(r.review_one("t1")) == want
+    assert FakeAgent.calls[-1][0] == want
