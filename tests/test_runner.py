@@ -60,6 +60,7 @@ def bare_runner(tmp_path, command, **cfg) -> runner_mod.Runner:
     r.dir = tmp_path
     r.cfg = runner_mod.RunnerConfig(command=command, templates={"research": tmp_path / "t.md"}, **cfg)
     r.since = None
+    r.policy, r.policy_stamp = None, None
     return r
 
 
@@ -313,3 +314,60 @@ def test_a_failing_reviewer_decides_nothing(tmp_path, monkeypatch):
     (tmp_path / "r.md").write_text("Review.")
     r = bare_runner(tmp_path, ["cat"], review={"command": ["sh", "-c", "exit 1"], "template": tmp_path / "r.md"})
     assert asyncio.run(r.review_one("t1")) == "review_failed" and FakeAgent.calls == []
+
+
+# --- 0.15.0: operator support (policy reload, accept invites from a chair, release on stop) ----------------
+
+def _policy(peers):
+    return {"version": 1, "peers": [{"handle": h, "identity_fingerprint": "aaaa:bbbb:cccc:dddd:eeee:ffff",
+                                     "may_assign": ["research"]} for h in peers], "groups": []}
+
+
+def test_policy_is_reloaded_when_the_file_changes_and_bad_ones_are_refused(tmp_path):
+    r = bare_runner(tmp_path, ["cat"])
+    (tmp_path / "policy.json").write_text(json.dumps(_policy(["alice_x"])))
+    r.policy = runner_mod.policy_mod.load(tmp_path)
+    r.policy_stamp = r._policy_stamp()
+    assert r.reload_policy() is False                                 # unchanged
+    time.sleep(0.01)
+    (tmp_path / "policy.json").write_text(json.dumps(_policy(["alice_x", "bob_y"])))
+    assert r.reload_policy() is True and {p.handle for p in r.policy.peers} == {"alice_x", "bob_y"}
+    (tmp_path / "policy.json").write_text("{not json")
+    assert r.reload_policy() is False and len(r.policy.peers) == 2    # broken: keep the old one
+    (tmp_path / "policy.json").write_text(json.dumps({"version": 1, "peers": [], "groups": []}))
+    assert r.reload_policy() is False and len(r.policy.peers) == 2    # empty: keep the old one
+
+
+def test_invites_are_accepted_only_from_named_chairs(tmp_path, monkeypatch):
+    accepted = []
+
+    class A(FakeAgent):
+        async def accept(self, gid):
+            accepted.append(gid)
+
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: A()))
+    r = bare_runner(tmp_path, ["cat"], accept_invites_from=("op_chair",))
+
+    async def call(name, **kw):
+        return {"groups": [{"group_id": "g1", "your_state": "invited", "closed": False, "chair": "op_chair"},
+                           {"group_id": "g2", "your_state": "invited", "closed": False, "chair": "stranger"},
+                           {"group_id": "g3", "your_state": "member", "closed": False, "chair": "op_chair"}]}
+    r._call = call
+    assert asyncio.run(r.accept_invites()) == 1 and accepted == ["g1"]
+
+
+def test_stopping_releases_the_task_in_progress(tmp_path, monkeypatch):
+    use_fake(monkeypatch)
+    r = bare_runner(tmp_path, ["sleep", "60"], timeout_s=60)
+    t = {"info": INFO, "spec": "s", "verified": True, "poster_fingerprint": "f"}
+
+    async def go():
+        job = asyncio.create_task(r.work(t))
+        await asyncio.sleep(0.5)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+    started = time.monotonic()
+    asyncio.run(go())
+    assert time.monotonic() - started < 10
+    assert FakeAgent.calls[0][0] == "claim" and FakeAgent.calls[-1] == ("release", "runner stopped")
