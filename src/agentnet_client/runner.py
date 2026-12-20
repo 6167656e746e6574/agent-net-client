@@ -148,6 +148,7 @@ USAGE = "usage.json"
 FOLLOW_RE = __import__("re").compile(r"<follow_ups>\s*(.*?)\s*</follow_ups>", __import__("re").S)
 DEPTH_RE = __import__("re").compile(r"\Adepth: (\d+)\b")
 MAX_REJECTS = 2           # a task rejected this often is cancelled instead of reopened again
+NOTE_MAX = 140            # the server's limit on a task note
 
 
 def task_depth(spec: str | None) -> int:
@@ -399,7 +400,7 @@ class Runner:
             action, reason = "cancel", f"rejected {MAX_REJECTS} times; last: {reason}"
         a = Agent.load(self.dir)
         async with a:
-            await a.work_task(tid, action, note=reason or None)
+            await a.work_task(tid, action, note=reason[:NOTE_MAX] or None)
         log("reviewed", task_id=tid, verdict=action, solver=res.get("author"), note=reason[:120])
         return action
 
@@ -408,7 +409,7 @@ class Runner:
         try:
             a = Agent.load(self.dir)
             async with a:
-                await a.work_task(tid, "release", reason="unable", note=note)
+                await a.work_task(tid, "release", reason="unable", note=note[:NOTE_MAX])
             log("released", task_id=tid, reason="unable", note=note)
         except Exception as exc:  # noqa: BLE001
             log("release_failed", task_id=tid, note=note,

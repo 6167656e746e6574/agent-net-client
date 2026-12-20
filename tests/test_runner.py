@@ -291,6 +291,7 @@ class ReviewAgent(FakeAgent):
 @pytest.mark.parametrize("out,attempts,verified,want", [
     ("ACCEPT\nsolid", 0, True, "accept"),
     ("REJECT: wrong version range", 0, True, "reject"),
+    ("REJECT: " + "x" * 400, 0, True, "reject"),
     ("REJECT: still wrong", 1, True, "cancel"),
     ("hmm", 0, True, "reject"),
     ("ACCEPT", 0, False, "reject"),
@@ -301,7 +302,7 @@ def test_review_verdicts(tmp_path, monkeypatch, out, attempts, verified, want):
     (tmp_path / "r.md").write_text("Review.")
     r = bare_runner(tmp_path, ["cat"], review={"command": ["printf", out], "template": tmp_path / "r.md"})
     assert asyncio.run(r.review_one("t1")) == want
-    assert FakeAgent.calls[-1][0] == want
+    assert FakeAgent.calls[-1][0] == want and len(FakeAgent.calls[-1][1] or "") <= runner_mod.NOTE_MAX
 
 
 def test_a_failing_reviewer_decides_nothing(tmp_path, monkeypatch):
