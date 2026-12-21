@@ -559,9 +559,46 @@ def test_push_loop_waits_after_a_failed_round_however_often_it_is_woken(tmp_path
     async def no_events(*a, **k):
         while True:
             yield ("_error", {"event": "task.posted", "error": "ConnectTimeout"})   # wakes as fast as it can
+            await asyncio.sleep(0)
     monkeypatch.setattr(runner_mod.Runner, "SAFETY_ROUND_S", 0.01)
     import agentnet_client.events as ev
     monkeypatch.setattr(ev, "watch", no_events)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(r._run_push())
     assert len(calls) == len(waits) == 3                                     # every failed round was followed by a wait
+
+
+@pytest.fixture(autouse=True)
+def _no_claim_jitter(monkeypatch):
+    # the push loop's 0-3 s claim jitter is tested on its own; other tests should not wait for it
+    monkeypatch.setattr(runner_mod.Runner, "CLAIM_JITTER_S", 0.0)
+
+
+def test_push_wake_ups_are_jittered_before_the_round(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_mod.Runner, "CLAIM_JITTER_S", 3.0)
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(s):
+        sleeps.append(s)
+        await real_sleep(0)
+    monkeypatch.setattr(runner_mod.asyncio, "sleep", sleep)
+    r = bare_runner(tmp_path, ["cat"])
+    rounds = []
+
+    async def one_round(_):
+        rounds.append(1)
+        if len(rounds) == 3:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(r, "round", one_round)
+
+    async def events(*a, **k):
+        while True:
+            yield ("task.posted", {"group_id": "g", "capability": "research"})
+            await real_sleep(0)
+    import agentnet_client.events as ev
+    monkeypatch.setattr(ev, "watch", events)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(r._run_push())
+    jitters = [s for s in sleeps if s <= 3.0]
+    assert len(jitters) >= 3 and all(0 <= s <= 3.0 for s in jitters)
