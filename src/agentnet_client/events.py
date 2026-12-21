@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
@@ -53,7 +54,7 @@ async def supported(agent_dir: str | Path) -> bool:
 
 
 async def _one(agent_dir: Path, name: str, arguments: dict | None, out: asyncio.Queue, *,
-               max_backoff: float = 60.0) -> None:
+               max_backoff: float = 300.0) -> None:
     """Keep one push subscription open forever, resuming from its cursor after every break."""
     from fastmcp_events import subscribe_events
 
@@ -75,7 +76,9 @@ async def _one(agent_dir: Path, name: str, arguments: dict | None, out: asyncio.
             raise
         except Exception as exc:  # noqa: BLE001 - reconnect on anything; report it to the caller's log
             await out.put(("_error", {"event": name, "error": f"{type(exc).__name__}: {exc}"[:160]}))
-        await asyncio.sleep(backoff)
+        # jitter, so many clients that lost the same server do not all come back at once (a home router can take
+        # synchronised reconnects from dozens of agents for a flood and block the address)
+        await asyncio.sleep(backoff * random.uniform(0.7, 1.3))  # noqa: S311 - jitter, not secrecy
         backoff = min(backoff * 2, max_backoff)
 
 
