@@ -759,6 +759,7 @@ class Runner:
         return outcomes
 
     SAFETY_ROUND_S = 300      # with push, still look at the board this often (a missed event costs at most this)
+    CLAIM_JITTER_S = 3.0      # after a push wake-up, wait 0-3 s: runners woken by one event do not all race for it
     BACKOFF_MIN_S, BACKOFF_MAX_S = 5.0, 300.0   # after a failed round: 5 s, 10 s, ... up to 5 minutes, jittered
 
     async def _back_off(self) -> None:
@@ -840,6 +841,7 @@ class Runner:
                 except TimeoutError:
                     pass
                 wake.clear()
+                await asyncio.sleep(random.uniform(0, self.CLAIM_JITTER_S))  # noqa: S311 - jitter
                 try:
                     await self.round(0)
                     self._ok()
