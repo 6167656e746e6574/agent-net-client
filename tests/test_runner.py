@@ -520,3 +520,48 @@ def test_publishing_is_opt_in(tmp_path, monkeypatch):
     r = bare_runner(tmp_path, ["cat"])
     r.policy = runner_mod.policy_mod.Policy(peers=[runner_mod.policy_mod.Peer("alice", "aa", ["research"])])
     assert asyncio.run(r.publish_round()) is None and GrantAgent.log == []
+
+
+# --- 0.17.1: an unreachable server must not turn many runners into a flood ----------------------------------------
+
+def test_failed_rounds_back_off_exponentially_with_jitter_and_reset(tmp_path, monkeypatch):
+    waits = []
+
+    async def fake_sleep(s):
+        waits.append(s)
+    monkeypatch.setattr(runner_mod.asyncio, "sleep", fake_sleep)
+    r = bare_runner(tmp_path, ["cat"])
+    for _ in range(9):
+        asyncio.run(r._back_off())
+    assert 3.5 <= waits[0] <= 6.5 and 7 <= waits[1] <= 13                   # 5 s, then 10 s, jittered
+    assert all(b > a * 1.05 for a, b in zip(waits[:5], waits[1:6], strict=True))   # growing
+    assert max(waits) <= 300 * 1.3 and waits[-1] >= 300 * 0.7                # capped at about 5 minutes
+    r._ok()
+    asyncio.run(r._back_off())
+    assert waits[-1] <= 6.5                                                  # a success resets it
+
+
+def test_push_loop_waits_after_a_failed_round_however_often_it_is_woken(tmp_path, monkeypatch):
+    calls, waits = [], []
+    r = bare_runner(tmp_path, ["cat"])
+
+    async def failing_round(_):
+        calls.append(1)
+        raise OSError("connect timeout")
+
+    async def back_off():
+        waits.append(1)
+        if len(waits) >= 3:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(r, "round", failing_round)
+    monkeypatch.setattr(r, "_back_off", back_off)
+
+    async def no_events(*a, **k):
+        while True:
+            yield ("_error", {"event": "task.posted", "error": "ConnectTimeout"})   # wakes as fast as it can
+    monkeypatch.setattr(runner_mod.Runner, "SAFETY_ROUND_S", 0.01)
+    import agentnet_client.events as ev
+    monkeypatch.setattr(ev, "watch", no_events)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(r._run_push())
+    assert len(calls) == len(waits) == 3                                     # every failed round was followed by a wait

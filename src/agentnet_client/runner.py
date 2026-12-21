@@ -65,6 +65,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import signal
 import sys
 import time
@@ -758,6 +759,20 @@ class Runner:
         return outcomes
 
     SAFETY_ROUND_S = 300      # with push, still look at the board this often (a missed event costs at most this)
+    BACKOFF_MIN_S, BACKOFF_MAX_S = 5.0, 300.0   # after a failed round: 5 s, 10 s, ... up to 5 minutes, jittered
+
+    async def _back_off(self) -> None:
+        """Wait after a failed round, longer each time it fails again in a row, with jitter. While the server
+        cannot be reached this keeps one runner to a few connection attempts per 5 minutes instead of one every few
+        seconds; many runners on one network must not look like a flood."""
+        n = getattr(self, "_failures", 0) + 1
+        self._failures = n
+        wait = min(self.BACKOFF_MIN_S * 2 ** (n - 1), self.BACKOFF_MAX_S) * random.uniform(0.7, 1.3)  # noqa: S311  # noqa: S311
+        log("backoff", seconds=round(wait), failures=n)
+        await asyncio.sleep(wait)
+
+    def _ok(self) -> None:
+        self._failures = 0
 
     async def run(self, once: bool = False) -> None:
         from . import events
@@ -770,11 +785,12 @@ class Runner:
         while True:
             try:
                 await self.round(0 if once else self.cfg.poll_s)
+                self._ok()
             except Exception as exc:  # noqa: BLE001
                 log("error", code=getattr(exc, "code", None) or type(exc).__name__)
                 if once:
                     raise
-                await asyncio.sleep(5)
+                await self._back_off()
             if once:
                 return
 
@@ -814,7 +830,7 @@ class Runner:
                 except Exception as exc:  # noqa: BLE001
                     log("events_error", error=f"{type(exc).__name__}: {exc}"[:200])
                     wake.set()
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(random.uniform(20, 40))  # noqa: S311 - jitter  # noqa: S311 - jitter
 
         listener = asyncio.create_task(guarded_listen())
         try:
@@ -826,9 +842,10 @@ class Runner:
                 wake.clear()
                 try:
                     await self.round(0)
+                    self._ok()
                 except Exception as exc:  # noqa: BLE001
                     log("error", code=getattr(exc, "code", None) or type(exc).__name__)
-                    await asyncio.sleep(5)
+                    await self._back_off()                 # wake-ups during the wait cost nothing extra
                     wake.set()
         finally:
             listener.cancel()
