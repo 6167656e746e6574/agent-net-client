@@ -545,13 +545,16 @@ class Runner:
         if not self.cfg.publish_grants or self.policy is None:
             return None
         want = "on" if self.under("tasks_per_day") else "off"
-        key = (want, self.policy_stamp, time.strftime("%Y-%m-%d", time.gmtime()), int(time.time() // self.REPUBLISH_S))
-        if key == getattr(self, "published", None):
-            return None
         a = Agent.load(self.dir)
         async with a:
-            gids = list(self.cfg.groups) or [g["group_id"] for g in (await a.call("groups"))["groups"]
-                                              if g["your_state"] == "member" and not g["closed"]]
+            # the boards are part of what is published: a board joined since (an accepted invitation) gets the
+            # grants at the next round, not hours later
+            gids = list(self.cfg.groups) or sorted(g["group_id"] for g in (await a.call("groups"))["groups"]
+                                                   if g["your_state"] == "member" and not g["closed"])
+            key = (want, self.policy_stamp, time.strftime("%Y-%m-%d", time.gmtime()),
+                   int(time.time() // self.REPUBLISH_S), tuple(gids))
+            if key == getattr(self, "published", None):
+                return None
             pol, failed = self.publishable(), 0
             for gid in gids:
                 try:

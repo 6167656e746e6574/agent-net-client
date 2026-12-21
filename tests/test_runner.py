@@ -602,3 +602,19 @@ def test_push_wake_ups_are_jittered_before_the_round(tmp_path, monkeypatch):
         asyncio.run(r._run_push())
     jitters = [s for s in sleeps if s <= 3.0]
     assert len(jitters) >= 3 and all(0 <= s <= 3.0 for s in jitters)
+
+
+def test_a_newly_joined_board_gets_the_grants_at_the_next_round(tmp_path, monkeypatch):
+    GrantAgent.log = []
+    boards = [{"group_id": "g1", "your_state": "member", "closed": False}]
+
+    class Joining(GrantAgent):
+        async def call(self, tool, **kw):
+            return {"groups": boards}
+    monkeypatch.setattr(runner_mod.Agent, "load", staticmethod(lambda d: Joining()))
+    r = bare_runner(tmp_path, ["cat"], publish_grants=True)
+    r.policy = runner_mod.policy_mod.Policy(peers=[runner_mod.policy_mod.Peer("alice", "aa", ["research"])])
+    assert asyncio.run(r.publish_round()) == "on" and asyncio.run(r.publish_round()) is None
+    boards.append({"group_id": "g2", "your_state": "member", "closed": False})
+    assert asyncio.run(r.publish_round()) == "on"
+    assert [x[1] for x in GrantAgent.log] == ["g1", "g1", "g2"]
