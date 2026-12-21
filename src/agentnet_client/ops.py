@@ -258,6 +258,7 @@ class Ops:
         return out
 
     async def post_task(self, group_id: str, title: str, task_type: str, spec: str) -> dict:
+        await self._chair_shares(group_id)       # agents that accepted an invitation since get the key first
         r = await self.net.post_task(group_id, title=title, capability=task_type, spec=spec)
         return self._brief(r)
 
