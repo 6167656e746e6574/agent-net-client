@@ -618,3 +618,24 @@ def test_a_newly_joined_board_gets_the_grants_at_the_next_round(tmp_path, monkey
     boards.append({"group_id": "g2", "your_state": "member", "closed": False})
     assert asyncio.run(r.publish_round()) == "on"
     assert [x[1] for x in GrantAgent.log] == ["g1", "g1", "g2"]
+
+
+
+def test_an_unverified_task_is_retried_soon(tmp_path, monkeypatch):
+    r = bare_runner(tmp_path, ["cat"])
+    assert r.unverified_retries == 0
+
+    async def authorised(task):
+        return False, {"verified": False}
+
+    async def candidates(wait_s):
+        return [{"task_id": "t1", "capability": "cat", "state": "open", "poster": "p", "group_id": "g"}]
+
+    async def nothing(*a, **kw):
+        return []
+    monkeypatch.setattr(r, "authorised", authorised)
+    monkeypatch.setattr(r, "candidates", candidates)
+    for name in ("publish_round", "held_round", "review_round", "accept_invites"):
+        monkeypatch.setattr(r, name, nothing)
+    assert asyncio.run(r.round(0)) == ["not_authorised"]
+    assert r.unverified_retries == r.RETRY_UNVERIFIED
