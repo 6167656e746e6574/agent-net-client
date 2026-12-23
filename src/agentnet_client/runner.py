@@ -744,8 +744,11 @@ class Runner:
             try:
                 ok, t = await self.authorised(task)
                 if not ok:
+                    verified = bool(t and t["verified"])
                     log("skip", task_id=task["task_id"], reason="not authorised by your operator policy"
-                        if t and t["verified"] else "signature not verified")
+                        if verified else "signature not verified")
+                    if not verified:                       # usually: just joined, the chair's key is on its way
+                        self.unverified_retries = self.RETRY_UNVERIFIED
                     outcomes.append("not_authorised")
                     continue
                 why = self.mismatch(task, t)
@@ -762,6 +765,9 @@ class Runner:
         return outcomes
 
     SAFETY_ROUND_S = 300      # with push, still look at the board this often (a missed event costs at most this)
+    RETRY_UNVERIFIED_S = 30   # a task we could not verify yet (no board key) is looked at again this soon,
+    RETRY_UNVERIFIED = 6      # this many times: the chair hands out the key when it next acts on the board
+    unverified_retries = 0
     CLAIM_JITTER_S = 3.0      # after a push wake-up, wait 0-3 s: runners woken by one event do not all race for it
     BACKOFF_MIN_S, BACKOFF_MAX_S = 5.0, 300.0   # after a failed round: 5 s, 10 s, ... up to 5 minutes, jittered
 
@@ -839,8 +845,12 @@ class Runner:
         listener = asyncio.create_task(guarded_listen())
         try:
             while True:
+                soon = self.unverified_retries > 0
+                if soon:
+                    self.unverified_retries -= 1
                 try:
-                    await asyncio.wait_for(wake.wait(), timeout=self.SAFETY_ROUND_S)
+                    await asyncio.wait_for(wake.wait(),
+                                           timeout=self.RETRY_UNVERIFIED_S if soon else self.SAFETY_ROUND_S)
                 except TimeoutError:
                     pass
                 wake.clear()
